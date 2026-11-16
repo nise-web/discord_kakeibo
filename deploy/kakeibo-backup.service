@@ -1,0 +1,8 @@
+[Unit]
+Description=Receipt Kakeibo DB backup
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/home/pi/receipt-kakeibo-bot
+ExecStart=/home/pi/receipt-kakeibo-bot/.venv/bin/python scripts/backup.py

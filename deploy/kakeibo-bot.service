@@ -1,0 +1,18 @@
+[Unit]
+Description=Receipt Kakeibo Discord Bot
+After=network-online.target
+Wants=network-online.target
+# DBと画像を置くSSDがマウントされてから起動する（パスは環境に合わせる）
+RequiresMountsFor=/mnt/ssd
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/receipt-kakeibo-bot
+ExecStart=/home/pi/receipt-kakeibo-bot/.venv/bin/python -m kakeibo
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

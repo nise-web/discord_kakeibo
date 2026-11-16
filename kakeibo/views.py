@@ -1,0 +1,375 @@
+"""確認画面（Embed）とボタン・プルダウン・Modal。
+
+ボタンは DynamicItem なので、Botを再起動しても押せる。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import TYPE_CHECKING
+
+import discord
+
+from .processing import check_totals
+from .util import parse_date, parse_yen
+
+if TYPE_CHECKING:
+    from .bot import KakeiboBot
+
+log = logging.getLogger(__name__)
+
+SOURCE_LABEL = {"receipt": "レシート", "manual": "手入力", "online": "ネット"}
+
+
+def _trim(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def entry_embed(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None) -> discord.Embed:
+    db = bot.db
+    e = db.entry(entry_id)
+    items = db.items(entry_id)
+    discounts = db.discounts(entry_id)
+    confirmed = e["status"] == "confirmed"
+
+    title = f"{'✅ 登録済み' if confirmed else '📝 未確定'} #{e['id']}  {e['store'] or '（店名なし）'}"
+    color = discord.Color.green() if confirmed else discord.Color.orange()
+    em = discord.Embed(title=_trim(title, 256), color=color)
+
+    pay = e["payment_name"]
+    if not pay:
+        hint = None
+        if e["ai_raw"]:
+            try:
+                hint = json.loads(e["ai_raw"]).get("payment_text")
+            except (ValueError, AttributeError):
+                hint = None
+        pay = f"未設定（レシート表記: {hint}）" if hint else "未設定"
+    em.add_field(name="日付", value=e["date"])
+    em.add_field(name="支払方法", value=_trim(pay, 1024))
+    em.add_field(name="入力元", value=SOURCE_LABEL.get(e["source"], e["source"]))
+
+    lines = []
+    for n, it in enumerate(items, 1):
+        qty = f" ×{it['quantity']}" if it["quantity"] != 1 else ""
+        tax = "※" if it["tax_rate"] == 8 else ""
+        price = (f"~~¥{it['list_price']:,}~~ −{it['discount']:,} → **¥{it['paid']:,}**"
+                 if it["discount"] else f"**¥{it['paid']:,}**")
+        lines.append(f"`{n:>2}` {tax}{_trim(it['name'], 40)}{qty}　{price}　[{it['category'] or '未分類'}]")
+    body = []
+    total_len = 0
+    for i, ln in enumerate(lines):
+        if total_len + len(ln) > 3300:
+            body.append(f"…ほか {len(lines) - i} 品目")
+            break
+        body.append(ln)
+        total_len += len(ln) + 1
+    wide = [d for d in discounts if d["item_id"] is None]
+    if wide:
+        body.append("")
+        body += [f"🏷 {d['name']}: −¥{d['amount']:,}（各品目に按分済み）" for d in wide]
+    em.description = "\n".join(body) or "品目なし"
+
+    disc_total = sum(it["discount"] for it in items)
+    summary = f"**¥{e['total']:,}**"
+    if disc_total:
+        summary += f"（値引き計 ¥{disc_total:,}）"
+    if e["points_used"]:
+        summary += f"\nうちポイント利用 ¥{e['points_used']:,}"
+    em.add_field(name="合計（税込）", value=summary, inline=False)
+
+    warns = list(notes or [])
+    for w in check_totals(e["total"], items):
+        if not any("合いません" in x for x in warns):
+            warns.append(w)
+    if warns:
+        em.add_field(name="確認してください", value=_trim("\n".join(warns), 1024), inline=False)
+    if not confirmed:
+        em.set_footer(text="※は軽減税率8% ／ 内容を確認して「登録」を押してください")
+    return em
+
+
+async def refresh_message(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None) -> None:
+    """保存済みの確認メッセージを最新の内容に書き換える。"""
+    e = bot.db.entry(entry_id)
+    if not e or not e["channel_id"] or not e["message_id"]:
+        return
+    try:
+        ch = bot.get_channel(e["channel_id"]) or await bot.fetch_channel(e["channel_id"])
+        msg = await ch.fetch_message(e["message_id"])
+        view = None if e["status"] == "confirmed" else entry_view(entry_id)
+        await msg.edit(embed=entry_embed(bot, entry_id, notes), view=view)
+    except discord.HTTPException as ex:
+        log.warning("確認メッセージの更新に失敗 #%s: %s", entry_id, ex)
+
+
+def entry_view(entry_id: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(ConfirmButton(entry_id))
+    v.add_item(EditBasicButton(entry_id))
+    v.add_item(EditItemsButton(entry_id))
+    v.add_item(DiscardButton(entry_id))
+    return v
+
+
+async def _owner_ok(interaction: discord.Interaction) -> bool:
+    bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+    if bot.cfg.owner_id and interaction.user.id != bot.cfg.owner_id:
+        await interaction.response.send_message("このBotは持ち主専用です。", ephemeral=True)
+        return False
+    return True
+
+
+async def _load_pending(interaction: discord.Interaction, entry_id: int):
+    bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+    e = bot.db.entry(entry_id)
+    if not e:
+        await interaction.response.send_message(f"#{entry_id} は見つかりません（削除済み？）", ephemeral=True)
+        return None
+    if e["status"] == "confirmed":
+        await interaction.response.send_message(f"#{entry_id} は登録済みです。", ephemeral=True)
+        return None
+    return e
+
+
+class _EntryButton:
+    """各ボタン共通の処理（DynamicItem と一緒に継承する）。"""
+    action = ""
+    label = ""
+    style = discord.ButtonStyle.secondary
+    emoji: str | None = None
+
+    def __init__(self, entry_id: int):
+        self.entry_id = entry_id
+        super().__init__(discord.ui.Button(label=self.label, style=self.style, emoji=self.emoji,
+                                           custom_id=f"kb:{self.action}:{entry_id}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match: re.Match[str]):
+        return cls(int(match["id"]))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _owner_ok(interaction)
+
+
+class ConfirmButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:confirm:(?P<id>\d+)"):
+    action, label, style, emoji = "confirm", "登録", discord.ButtonStyle.success, "✅"
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        if not await _load_pending(interaction, self.entry_id):
+            return
+        if not bot.db.items(self.entry_id):
+            await interaction.response.send_message("品目が1つもありません。", ephemeral=True)
+            return
+        from .db import now_iso
+        bot.db.update_entry(self.entry_id, status="confirmed", confirmed_at=now_iso())
+        await interaction.response.edit_message(embed=entry_embed(bot, self.entry_id), view=None)
+        await bot.after_confirm(self.entry_id)
+
+
+class EditBasicButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:basic:(?P<id>\d+)"):
+    action, label, emoji = "basic", "基本情報を修正", "✏️"
+
+    async def callback(self, interaction: discord.Interaction):
+        e = await _load_pending(interaction, self.entry_id)
+        if e:
+            await interaction.response.send_modal(BasicModal(interaction.client, e))
+
+
+class EditItemsButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:items:(?P<id>\d+)"):
+    action, label, emoji = "items", "品目を修正", "🧾"
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _load_pending(interaction, self.entry_id):
+            return
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        await interaction.response.send_message(
+            "直す品目を選んでください（品名を空にして保存すると削除）",
+            view=ItemPickerView(bot, self.entry_id), ephemeral=True)
+
+
+class DiscardButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:discard:(?P<id>\d+)"):
+    action, label, style, emoji = "discard", "破棄", discord.ButtonStyle.danger, "🗑"
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        if not await _load_pending(interaction, self.entry_id):
+            return
+        bot.delete_entry_with_image(self.entry_id)
+        await interaction.response.edit_message(
+            content=f"🗑 #{self.entry_id} を破棄しました。", embed=None, view=None)
+
+
+DYNAMIC_ITEMS = (ConfirmButton, EditBasicButton, EditItemsButton, DiscardButton)
+
+
+# ---- 基本情報の Modal ----
+
+class BasicModal(discord.ui.Modal, title="基本情報を修正"):
+    def __init__(self, bot: "KakeiboBot", e):
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.entry_id = e["id"]
+        self.store = discord.ui.TextInput(label="店名", default=e["store"], required=False, max_length=100)
+        self.date = discord.ui.TextInput(label="日付（YYYY-MM-DD）", default=e["date"], max_length=20)
+        self.total = discord.ui.TextInput(label="合計（税込・ポイント利用前）", default=str(e["total"]), max_length=12)
+        self.payment = discord.ui.TextInput(
+            label="支払方法", default=e["payment_name"] or "", required=False, max_length=50,
+            placeholder="登録済みの名前: " + "、".join(r["name"] for r in bot.db.payment_methods())[:80])
+        self.points = discord.ui.TextInput(label="ポイント利用額", default=str(e["points_used"]), max_length=12)
+        for x in (self.store, self.date, self.total, self.payment, self.points):
+            self.add_item(x)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        db = self.bot.db
+        errors = []
+        d = parse_date(self.date.value, self.bot.today())
+        if not d:
+            errors.append("日付の形式が正しくありません。")
+        total = parse_yen(self.total.value)
+        if total is None or total < 0:
+            errors.append("合計は0以上の数字で入力してください。")
+        points = parse_yen(self.points.value or "0")
+        if points is None or points < 0:
+            errors.append("ポイント利用額は0以上の数字で入力してください。")
+        pid = None
+        if self.payment.value.strip():
+            pid = db.find_payment_method(self.payment.value)
+            if not pid:
+                names = "、".join(r["name"] for r in db.payment_methods())
+                errors.append(f"支払方法「{self.payment.value}」は未登録です（登録済み: {names}）。"
+                              "`/payment add` で追加できます。")
+        if errors:
+            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            return
+        db.update_entry(self.entry_id, store=self.store.value.strip(), date=d.isoformat(),
+                        total=total, points_used=points, payment_method_id=pid)
+        if interaction.message:
+            await interaction.response.edit_message(embed=entry_embed(self.bot, self.entry_id),
+                                                    view=entry_view(self.entry_id))
+        else:
+            await interaction.response.send_message("修正しました。", ephemeral=True)
+            await refresh_message(self.bot, self.entry_id)
+
+
+# ---- 品目の選択と Modal ----
+
+class ItemPickerView(discord.ui.View):
+    def __init__(self, bot: "KakeiboBot", entry_id: int):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.entry_id = entry_id
+        items = bot.db.items(entry_id)
+        options = [discord.SelectOption(label="＋ 品目を追加", value="new")]
+        for n, it in enumerate(items, 1):
+            options.append(discord.SelectOption(
+                label=_trim(f"{n}. {it['name']}", 100),
+                description=_trim(f"¥{it['paid']:,}（定価¥{it['list_price']:,} 値引¥{it['discount']:,}）"
+                                  f" {it['category'] or '未分類'}", 100),
+                value=str(it["id"])))
+        # Discord のプルダウンは25件まで・1メッセージ5段まで
+        for k in range(0, min(len(options), 125), 25):
+            sel = discord.ui.Select(placeholder=f"品目を選ぶ（{k + 1}〜）", options=options[k:k + 25])
+            sel.callback = self._make_cb(sel)
+            self.add_item(sel)
+
+    def _make_cb(self, sel: discord.ui.Select):
+        async def cb(interaction: discord.Interaction):
+            if not await _owner_ok(interaction):
+                return
+            if not await _load_pending(interaction, self.entry_id):
+                return
+            v = sel.values[0]
+            item = None if v == "new" else self.bot.db.q1("SELECT i.*, c.name AS category FROM items i "
+                                                          "LEFT JOIN categories c ON c.id=i.category_id "
+                                                          "WHERE i.id=?", (int(v),))
+            await interaction.response.send_modal(ItemModal(self.bot, self.entry_id, item))
+        return cb
+
+
+class ItemModal(discord.ui.Modal):
+    def __init__(self, bot: "KakeiboBot", entry_id: int, item):
+        super().__init__(title="品目を追加" if item is None else "品目を修正", timeout=900)
+        self.bot = bot
+        self.entry_id = entry_id
+        self.item = item
+        cats = bot.db.category_names()
+        self.name = discord.ui.TextInput(label="品名（空にすると削除）", default=item["name"] if item else "",
+                                         required=item is not None, max_length=100)
+        self.price = discord.ui.TextInput(label="定価（税込・数量込み）", default=str(item["list_price"]) if item else "",
+                                          max_length=12)
+        self.qty = discord.ui.TextInput(label="数量", default=str(item["quantity"]) if item else "1", max_length=6)
+        self.discount = discord.ui.TextInput(label="値引き（税込）", default=str(item["discount"]) if item else "0",
+                                             max_length=12)
+        self.category = discord.ui.TextInput(
+            label="カテゴリ", default=(item["category"] or "") if item else "その他", max_length=30,
+            placeholder=_trim("、".join(cats), 100))
+        for x in (self.name, self.price, self.qty, self.discount, self.category):
+            self.add_item(x)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        db = self.bot.db
+        name = self.name.value.strip()
+        if self.item is not None and not name:
+            db.delete_item(self.item["id"])
+            await interaction.response.edit_message(content=f"「{self.item['name']}」を削除しました。", view=None)
+            await refresh_message(self.bot, self.entry_id)
+            return
+        price, qty, disc = parse_yen(self.price.value), parse_yen(self.qty.value), parse_yen(self.discount.value or "0")
+        cid = db.category_id(self.category.value)
+        errors = []
+        if price is None or price < 0:
+            errors.append("定価は0以上の数字で入力してください。")
+        if qty is None or qty < 1:
+            errors.append("数量は1以上の数字で入力してください。")
+        if disc is None or disc < 0 or (price is not None and disc > price):
+            errors.append("値引きは0以上、定価以下で入力してください。")
+        if not cid:
+            errors.append(f"カテゴリ「{self.category.value}」はありません（{'、'.join(db.category_names())}）。")
+        if errors:
+            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            return
+        if self.item is None:
+            db.add_item(self.entry_id, name, qty, price, disc, cid)
+            msg = f"「{name}」を追加しました。"
+        else:
+            db.update_item(self.item["id"], name, qty, price, disc, cid)
+            msg = f"「{name}」を修正しました。"
+        await interaction.response.edit_message(content=msg + "（続けて直すときは、もう一度「品目を修正」）",
+                                                view=None)
+        await refresh_message(self.bot, self.entry_id)
+
+
+# ---- 削除の確認 ----
+
+class DeleteConfirmView(discord.ui.View):
+    def __init__(self, bot: "KakeiboBot", entry_id: int):
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.entry_id = entry_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _owner_ok(interaction)
+
+    @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger, emoji="🗑")
+    async def yes(self, interaction: discord.Interaction, _):
+        e = self.bot.db.entry(self.entry_id)
+        if not e:
+            await interaction.response.edit_message(content="既に削除されています。", embed=None, view=None)
+            return
+        self.bot.delete_entry_with_image(self.entry_id)
+        await interaction.response.edit_message(content=f"🗑 #{self.entry_id} を削除しました。", embed=None, view=None)
+        if e["channel_id"] and e["message_id"]:
+            try:
+                ch = self.bot.get_channel(e["channel_id"]) or await self.bot.fetch_channel(e["channel_id"])
+                msg = await ch.fetch_message(e["message_id"])
+                await msg.edit(content=f"🗑 #{self.entry_id} は削除されました。", embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, _):
+        await interaction.response.edit_message(content="削除をやめました。", embed=None, view=None)
+

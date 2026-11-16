@@ -1,0 +1,578 @@
+"""Discord Bot 本体：スラッシュコマンド・画像投稿の受付・定期実行。"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from . import reports, stats
+from .ai import AI, AIError
+from .config import Config
+from .db import DB, PAYMENT_KINDS
+from .imaging import PDF, guess_media_type, save_original, shrink_for_ai
+from .processing import normalize
+from .util import parse_date, parse_month
+from .views import DYNAMIC_ITEMS, DeleteConfirmView, entry_embed, entry_view
+
+log = logging.getLogger("kakeibo")
+
+MAX_UPLOAD = 20 * 1024 * 1024
+
+
+class KakeiboBot(commands.Bot):
+    def __init__(self, cfg: Config):
+        intents = discord.Intents.default()
+        intents.message_content = cfg.upload_by_message
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        self.cfg = cfg
+        self.db = DB(cfg.db_path)
+        if cfg.ai_provider == "gemini":
+            from .ai_gemini import GeminiAI
+            if not cfg.gemini_api_key:
+                raise SystemExit("AI_PROVIDER=gemini ですが GEMINI_API_KEY が .env にありません")
+            self.ai = GeminiAI(cfg.gemini_api_key, cfg.gemini_model)
+        else:
+            self.ai = AI(cfg.model_extract, cfg.model_light, cfg.model_analysis)
+        cfg.image_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- 共通 ----
+    def now(self) -> datetime:
+        return datetime.now(self.cfg.timezone)
+
+    def today(self) -> date:
+        return self.now().date()
+
+    def channel_id(self, kind: str) -> int | None:
+        """settings テーブル優先、なければ .env の値。kind = receipt / report / alert"""
+        v = self.db.get_setting(f"{kind}_channel_id")
+        if v:
+            return int(v)
+        return getattr(self.cfg, f"{kind}_channel_id")
+
+    def report_hour(self) -> int:
+        v = self.db.get_setting("report_hour")
+        return int(v) if v else self.cfg.report_hour
+
+    async def get_text_channel(self, kind: str):
+        cid = self.channel_id(kind)
+        if not cid:
+            return None
+        try:
+            return self.get_channel(cid) or await self.fetch_channel(cid)
+        except discord.HTTPException:
+            log.warning("チャンネル %s (%s) が見つかりません", kind, cid)
+            return None
+
+    def delete_entry_with_image(self, entry_id: int) -> None:
+        e = self.db.entry(entry_id)
+        if e and e["image_path"]:
+            try:
+                Path(e["image_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.db.delete_entry(entry_id)
+
+    async def setup_hook(self) -> None:
+        self.add_dynamic_items(*DYNAMIC_ITEMS)
+        register_commands(self)
+        if self.cfg.guild_id:
+            guild = discord.Object(id=self.cfg.guild_id)
+            self.tree.copy_global_to(guild=guild)
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync(guild=guild)
+            await self.tree.sync()  # グローバル側を空にして二重表示を防ぐ
+        else:
+            await self.tree.sync()
+        self.scheduler.start()
+
+    async def on_ready(self) -> None:
+        log.info("ログインしました: %s", self.user)
+
+    # ---- レシートの読み取り ----
+    async def read_receipt(self, data: bytes, filename: str, content_type: str | None):
+        """読み取り→計算→未確定で保存。(entry_id, 注意書き) を返す。"""
+        media = guess_media_type(filename, content_type)
+        if not media:
+            raise AIError("対応していない形式です（JPEG / PNG / WebP / GIF / PDF）。")
+        today = self.today()
+        path = save_original(self.cfg.image_dir, data, filename, today)
+        if media == PDF:
+            send, send_type = data, PDF
+        else:
+            send, send_type = shrink_for_ai(data, self.cfg.max_image_px)
+        cats = self.db.category_names()
+        pays = [r["name"] for r in self.db.payment_methods()]
+        try:
+            raw, raw_text = await self.ai.extract_receipt(send, send_type, cats, pays, today.isoformat())
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        if raw.get("document_type") == "not_receipt":
+            path.unlink(missing_ok=True)
+            raise AIError("レシート・領収書・注文画面ではないようです。")
+        norm = normalize(raw, today, cats)
+        pid = self.db.payment_method_id(norm.entry["payment_hint"]) or \
+            self.db.find_payment_method(norm.entry["payment_text"])
+        entry = {**norm.entry, "payment_method_id": pid, "image_path": str(path), "ai_raw": raw_text}
+        items = [{**it, "category_id": self.db.category_id(it["category"])} for it in norm.items]
+        entry_id = self.db.create_entry(entry, items, norm.discounts)
+        notes = list(norm.warnings)
+        if raw.get("notes"):
+            notes.append(f"AIのメモ: {raw['notes']}")
+        return entry_id, notes
+
+    async def after_confirm(self, entry_id: int) -> None:
+        """登録確定後：予算チェック → #alert"""
+        msgs = reports.budget_alerts(self.db, entry_id, self.today())
+        if not msgs:
+            return
+        ch = await self.get_text_channel("alert")
+        if ch:
+            await ch.send("\n".join(msgs))
+
+    # ---- 画像を投稿するだけで登録 ----
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or not self.cfg.upload_by_message:
+            return
+        if message.channel.id != self.channel_id("receipt") or not message.attachments:
+            return
+        if self.cfg.owner_id and message.author.id != self.cfg.owner_id:
+            return
+        for att in message.attachments:
+            if not guess_media_type(att.filename, att.content_type):
+                continue
+            await message.add_reaction("⏳")
+            try:
+                if att.size > MAX_UPLOAD:
+                    raise AIError("ファイルが大きすぎます（20MBまで）。")
+                entry_id, notes = await self.read_receipt(await att.read(), att.filename, att.content_type)
+            except AIError as e:
+                await message.reply(f"❌ {e}")
+                continue
+            except Exception:
+                log.exception("読み取りに失敗")
+                await message.reply("❌ 読み取り中にエラーが起きました。ログを確認してください。")
+                continue
+            finally:
+                try:
+                    await message.remove_reaction("⏳", self.user)
+                except discord.HTTPException:
+                    pass
+            sent = await message.reply(embed=entry_embed(self, entry_id, notes), view=entry_view(entry_id))
+            self.db.update_entry(entry_id, channel_id=sent.channel.id, message_id=sent.id)
+
+    # ---- 定期実行 ----
+    @tasks.loop(minutes=10)
+    async def scheduler(self) -> None:
+        try:
+            await self._run_reports()
+            await self._remind_pending()
+        except Exception:
+            log.exception("定期処理でエラー")
+
+    @scheduler.before_loop
+    async def _wait_ready(self) -> None:
+        await self.wait_until_ready()
+
+    async def _run_reports(self) -> None:
+        now = self.now()
+        if now.hour < self.report_hour():
+            return
+        today = now.date()
+        # 月曜は週報（起動が遅れても、その日のうちなら送る。送った記録で二重送信を防ぐ）
+        if today.weekday() == 0:
+            p = stats.last_week(today)
+            if not self.db.was_notified("weekly_report", p.start.isoformat()):
+                ch = await self.get_text_channel("report")
+                if ch:
+                    rep = await reports.weekly(self.db, self.ai, today)
+                    await send_report(ch, rep)
+                    self.db.log_notification("weekly_report", p.start.isoformat())
+        if today.day == 1:
+            y, m = stats.prev_month(today.year, today.month)
+            key = f"{y}-{m:02d}"
+            if not self.db.was_notified("monthly_report", key):
+                ch = await self.get_text_channel("report")
+                if ch:
+                    rep = await reports.monthly(self.db, self.ai, y, m)
+                    await send_report(ch, rep)
+                    self.db.log_notification("monthly_report", key)
+
+    async def _remind_pending(self) -> None:
+        # created_at と同じ（システムのローカル時刻）基準で比べる
+        limit = (datetime.now().astimezone() - timedelta(hours=24)).isoformat(timespec="seconds")
+        rows = [r for r in self.db.stale_pending(limit)
+                if not self.db.was_notified("pending_reminder", str(r["id"]))]
+        if not rows:
+            return
+        ch = await self.get_text_channel("alert")
+        if not ch:
+            return
+        lines = ["⏰ 未確定のままのレシートがあります。確認して「登録」か「破棄」を押してください。"]
+        for r in rows:
+            link = (f"https://discord.com/channels/{ch.guild.id}/{r['channel_id']}/{r['message_id']}"
+                    if r["message_id"] and getattr(ch, "guild", None) else "")
+            lines.append(f"・#{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
+            self.db.log_notification("pending_reminder", str(r["id"]))
+        await ch.send("\n".join(lines)[:2000])
+
+
+async def send_report(channel, rep: reports.Report) -> None:
+    em = discord.Embed(title=rep.title, description=rep.body[:4096], color=discord.Color.blurple())
+    files = [discord.File(buf, filename=name) for name, buf in rep.images]
+    if files:
+        em.set_image(url=f"attachment://{rep.images[0][0]}")
+    await channel.send(embed=em, files=files)
+
+
+# =====================================================================
+# スラッシュコマンド
+# =====================================================================
+
+def register_commands(bot: KakeiboBot) -> None:
+    tree = bot.tree
+    db = bot.db
+
+    async def owner_check(interaction: discord.Interaction) -> bool:
+        if bot.cfg.owner_id and interaction.user.id != bot.cfg.owner_id:
+            raise app_commands.CheckFailure("このBotは持ち主専用です。")
+        return True
+
+    tree.interaction_check = owner_check  # type: ignore[method-assign]
+
+    @tree.error
+    async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+        msg = str(error) if isinstance(error, app_commands.CheckFailure) else "エラーが起きました。"
+        if not isinstance(error, app_commands.CheckFailure):
+            log.exception("コマンドエラー", exc_info=error)
+        if interaction.response.is_done():
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"❌ {msg}", ephemeral=True)
+
+    async def category_ac(_: discord.Interaction, current: str):
+        return [app_commands.Choice(name=n, value=n) for n in db.category_names() if current in n][:25]
+
+    async def payment_ac(_: discord.Interaction, current: str):
+        return [app_commands.Choice(name=r["name"], value=r["name"])
+                for r in db.payment_methods() if current.lower() in r["name"].lower()][:25]
+
+    # ---- /receipt ----
+    @tree.command(name="receipt", description="レシート・領収書・注文画面（画像/PDF）を読み取る")
+    @app_commands.rename(file="画像")
+    @app_commands.describe(file="レシートの写真、ネット注文のスクショ、領収書PDF")
+    async def receipt(interaction: discord.Interaction, file: discord.Attachment):
+        if file.size > MAX_UPLOAD:
+            await interaction.response.send_message("ファイルが大きすぎます（20MBまで）。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            entry_id, notes = await bot.read_receipt(await file.read(), file.filename, file.content_type)
+        except AIError as e:
+            await interaction.followup.send(f"❌ {e}")
+            return
+        msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),
+                                              view=entry_view(entry_id), wait=True)
+        db.update_entry(entry_id, channel_id=msg.channel.id, message_id=msg.id)
+
+    # ---- /add ----
+    @tree.command(name="add", description="手入力で支出を登録する")
+    @app_commands.rename(amount="金額", content="内容", category="カテゴリ", payment="支払方法", day="日付")
+    @app_commands.describe(amount="税込の金額", content="何に使ったか（例: ランチ）",
+                           category="省略するとAIが推定", payment="支払方法",
+                           day="YYYY-MM-DD / MM/DD / 昨日（省略で今日）")
+    @app_commands.autocomplete(category=category_ac, payment=payment_ac)
+    async def add(interaction: discord.Interaction, amount: app_commands.Range[int, 0, 100_000_000],
+                  content: str, category: str | None = None, payment: str | None = None,
+                  day: str | None = None):
+        today = bot.today()
+        d = parse_date(day, today)
+        if not d:
+            await interaction.response.send_message("日付の形式が正しくありません。", ephemeral=True)
+            return
+        pid = None
+        if payment:
+            pid = db.find_payment_method(payment)
+            if not pid:
+                await interaction.response.send_message(
+                    f"支払方法「{payment}」は未登録です。`/payment add` で追加してください。", ephemeral=True)
+                return
+        if category and not db.category_id(category):
+            await interaction.response.send_message(f"カテゴリ「{category}」はありません。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        notes = []
+        if not category:
+            try:
+                category = await bot.ai.guess_category(content, "", db.category_names())
+            except AIError as e:
+                notes.append(f"カテゴリを推定できませんでした（{e}）")
+            if category:
+                notes.append(f"カテゴリはAIの推定です: {category}")
+            else:
+                category = "その他"
+        entry = {"date": d.isoformat(), "store": content, "total": amount, "source": "manual",
+                 "payment_method_id": pid, "points_used": 0}
+        item = {"name": content, "quantity": 1, "list_price": amount, "discount": 0, "paid": amount,
+                "tax_rate": 10, "category_id": db.category_id(category) or db.other_category_id()}
+        entry_id = db.create_entry(entry, [item], [])
+        msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),
+                                              view=entry_view(entry_id), wait=True)
+        db.update_entry(entry_id, channel_id=msg.channel.id, message_id=msg.id)
+
+    # ---- /list ----
+    @tree.command(name="list", description="最近の登録一覧")
+    @app_commands.rename(count="件数")
+    async def list_cmd(interaction: discord.Interaction, count: app_commands.Range[int, 1, 50] = 10):
+        rows = db.recent_entries(count)
+        if not rows:
+            await interaction.response.send_message("まだ登録がありません。", ephemeral=True)
+            return
+        lines = []
+        for r in rows:
+            st = "📝" if r["status"] == "pending" else "✅"
+            src = {"receipt": "🧾", "manual": "✍️", "online": "🛒"}.get(r["source"], "")
+            lines.append(f"{st} `#{r['id']:>4}` {r['date']} {src} {(r['store'] or '（店名なし）')[:20]}"
+                         f"　**¥{r['total']:,}**　{r['payment_name'] or ''}")
+        em = discord.Embed(title=f"最近の登録（{len(rows)}件）", description="\n".join(lines)[:4096])
+        em.set_footer(text="📝=未確定 ✅=登録済み ／ 詳細は /show ID")
+        await interaction.response.send_message(embed=em)
+
+    # ---- /show ----
+    @tree.command(name="show", description="登録の詳細（品目・値引き・元画像）")
+    @app_commands.rename(entry_id="id")
+    async def show(interaction: discord.Interaction, entry_id: int):
+        e = db.entry(entry_id)
+        if not e:
+            await interaction.response.send_message(f"#{entry_id} は見つかりません。", ephemeral=True)
+            return
+        em = entry_embed(bot, entry_id)
+        item_disc = [d for d in db.discounts(entry_id) if d["item_id"] is not None]
+        if item_disc:
+            em.add_field(name="品目の値引き",
+                         value="\n".join(f"・{d['item_name']}: {d['name']} −¥{d['amount']:,}"
+                                         for d in item_disc)[:1024], inline=False)
+        files = []
+        if e["image_path"] and Path(e["image_path"]).exists():
+            p = Path(e["image_path"])
+            files.append(discord.File(p, filename=f"receipt_{entry_id}{p.suffix}"))
+            if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                em.set_image(url=f"attachment://receipt_{entry_id}{p.suffix}")
+        view = entry_view(entry_id) if e["status"] == "pending" else discord.utils.MISSING
+        await interaction.response.send_message(embed=em, files=files, view=view)
+
+    # ---- /delete ----
+    @tree.command(name="delete", description="登録を削除する（確認あり）")
+    @app_commands.rename(entry_id="id")
+    async def delete(interaction: discord.Interaction, entry_id: int):
+        if not db.entry(entry_id):
+            await interaction.response.send_message(f"#{entry_id} は見つかりません。", ephemeral=True)
+            return
+        await interaction.response.send_message(f"#{entry_id} を削除しますか？",
+                                                embed=entry_embed(bot, entry_id),
+                                                view=DeleteConfirmView(bot, entry_id), ephemeral=True)
+
+    # ---- /summary ----
+    @tree.command(name="summary", description="月の集計とグラフ")
+    @app_commands.rename(month="年月")
+    @app_commands.describe(month="2026-11 / 11 / 先月（省略で今月）")
+    async def summary(interaction: discord.Interaction, month: str | None = None):
+        ym = parse_month(month, bot.today())
+        if not ym:
+            await interaction.response.send_message("年月の形式が正しくありません（例: 2026-11）。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        rep = await reports.monthly(db, bot.ai, *ym, with_ai=False)
+        em = discord.Embed(title=rep.title, description=rep.body[:4096], color=discord.Color.blurple())
+        files = [discord.File(buf, filename=name) for name, buf in rep.images]
+        if files:
+            em.set_image(url=f"attachment://{rep.images[0][0]}")
+        await interaction.followup.send(embed=em, files=files)
+
+    # ---- /ask ----
+    @tree.command(name="ask", description="家計簿について AI に質問する")
+    @app_commands.rename(question="質問")
+    async def ask(interaction: discord.Interaction, question: str):
+        await interaction.response.defer(thinking=True)
+        today = bot.today()
+        cur = stats.month_period(today.year, today.month)
+        py, pm = stats.prev_month(today.year, today.month)
+        prev = stats.month_period(py, pm)
+        weeks = []
+        for k in range(8):
+            p = stats.last_week(today - timedelta(days=7 * k))
+            weeks.append({"週": f"{p.start}〜{p.end}", "合計": stats.total(db, p),
+                          "カテゴリ別": dict(stats.by_category(db, p))})
+        context = {
+            "今日": today.isoformat(),
+            "月別（直近12か月）": stats.monthly_series(db, today.year, today.month, 12),
+            "週別（直近8週・新しい順）": weeks,
+            "今月の店別": [{"店": n, "金額": s, "回数": c} for n, s, c in stats.top_stores(db, cur, 15)],
+            "先月の店別": [{"店": n, "金額": s, "回数": c} for n, s, c in stats.top_stores(db, prev, 15)],
+            "今月の支払方法別": dict(stats.by_payment(db, cur)),
+            "今月の値引きが多い店": dict(stats.top_discount_stores(db, cur, 5)),
+            "今月の予算": [{k: b[k] for k in ("category", "budget", "spent")}
+                        for b in stats.budget_status(db, today.year, today.month)],
+            "未確定の件数": db.q1("SELECT COUNT(*) AS n FROM entries WHERE status='pending'")["n"],
+        }
+        try:
+            answer = await bot.ai.ask(question, context)
+        except AIError as e:
+            await interaction.followup.send(f"❌ {e}")
+            return
+        text = f"**Q. {question[:200]}**\n{answer}"
+        for k in range(0, len(text), 2000):
+            await interaction.followup.send(text[k:k + 2000])
+
+    # ---- /budget ----
+    @tree.command(name="budget", description="カテゴリ別の月予算を設定（0で解除）")
+    @app_commands.rename(category="カテゴリ", amount="金額")
+    @app_commands.autocomplete(category=category_ac)
+    async def budget(interaction: discord.Interaction, category: str,
+                     amount: app_commands.Range[int, 0, 100_000_000]):
+        cid = db.category_id(category)
+        if not cid:
+            await interaction.response.send_message(f"カテゴリ「{category}」はありません。", ephemeral=True)
+            return
+        db.set_budget(cid, amount)
+        today = bot.today()
+        lines = [f"✅ {category} の月予算を {'解除しました' if amount == 0 else f'¥{amount:,} にしました'}。", ""]
+        status = stats.budget_status(db, today.year, today.month)
+        lines += ["**今月の予算**"] + ([
+            f"・{b['category']}: ¥{b['spent']:,} / ¥{b['budget']:,}（{b['rate'] * 100:.0f}%）"
+            for b in status] or ["（予算なし）"])
+        await interaction.response.send_message("\n".join(lines))
+
+    # ---- /category ----
+    cat = app_commands.Group(name="category", description="カテゴリの追加・変更")
+
+    @cat.command(name="list", description="カテゴリ一覧")
+    async def cat_list(interaction: discord.Interaction):
+        budgets = {b["name"]: b["monthly_amount"] for b in db.budgets()}
+        lines = [f"{i}. {n}" + (f"（予算 ¥{budgets[n]:,}）" if n in budgets else "")
+                 for i, n in enumerate(db.category_names(), 1)]
+        await interaction.response.send_message("\n".join(lines))
+
+    @cat.command(name="add", description="カテゴリを追加")
+    @app_commands.rename(name="名前")
+    async def cat_add(interaction: discord.Interaction, name: app_commands.Range[str, 1, 30]):
+        if db.category_id(name):
+            await interaction.response.send_message("同じ名前があります。", ephemeral=True)
+            return
+        db.add_category(name.strip())
+        await interaction.response.send_message(f"✅ カテゴリ「{name}」を追加しました。")
+
+    @cat.command(name="rename", description="カテゴリの名前を変更")
+    @app_commands.rename(old="今の名前", new="新しい名前")
+    @app_commands.autocomplete(old=category_ac)
+    async def cat_rename(interaction: discord.Interaction, old: str, new: app_commands.Range[str, 1, 30]):
+        if db.category_id(new):
+            await interaction.response.send_message("同じ名前があります。", ephemeral=True)
+            return
+        ok = db.rename_category(old, new.strip())
+        await interaction.response.send_message(
+            f"✅ 「{old}」→「{new}」に変更しました。" if ok else f"「{old}」はありません。")
+
+    @cat.command(name="move", description="カテゴリの並び順を変更")
+    @app_commands.rename(name="名前", position="何番目")
+    @app_commands.autocomplete(name=category_ac)
+    async def cat_move(interaction: discord.Interaction, name: str, position: app_commands.Range[int, 1, 100]):
+        ok = db.move_category(name, position)
+        await interaction.response.send_message(
+            ("✅ 並び順: " + " / ".join(db.category_names())) if ok else f"「{name}」はありません。")
+
+    tree.add_command(cat)
+
+    # ---- /payment ----
+    pay = app_commands.Group(name="payment", description="支払方法の追加・変更")
+    kind_choices = [app_commands.Choice(name=k, value=k) for k in PAYMENT_KINDS]
+
+    @pay.command(name="list", description="支払方法一覧")
+    async def pay_list(interaction: discord.Interaction):
+        lines = [f"・{r['name']}（{r['kind']}）" for r in db.payment_methods()]
+        await interaction.response.send_message("\n".join(lines) or "なし")
+
+    @pay.command(name="add", description="支払方法を追加（例: 楽天カード / カード）")
+    @app_commands.rename(name="名前", kind="種別")
+    @app_commands.choices(kind=kind_choices)
+    async def pay_add(interaction: discord.Interaction, name: app_commands.Range[str, 1, 40],
+                      kind: app_commands.Choice[str]):
+        if db.payment_method_id(name):
+            await interaction.response.send_message("同じ名前があります。", ephemeral=True)
+            return
+        db.add_payment_method(name.strip(), kind.value)
+        await interaction.response.send_message(f"✅ 支払方法「{name}」（{kind.value}）を追加しました。")
+
+    @pay.command(name="edit", description="支払方法の名前・種別を変更")
+    @app_commands.rename(old="今の名前", new="新しい名前", kind="種別")
+    @app_commands.autocomplete(old=payment_ac)
+    @app_commands.choices(kind=kind_choices)
+    async def pay_edit(interaction: discord.Interaction, old: str, new: str | None = None,
+                       kind: app_commands.Choice[str] | None = None):
+        if new and db.payment_method_id(new) and new != old:
+            await interaction.response.send_message("同じ名前があります。", ephemeral=True)
+            return
+        ok = db.update_payment_method(old, new.strip() if new else None, kind.value if kind else None)
+        await interaction.response.send_message("✅ 変更しました。" if ok else f"「{old}」はありません。")
+
+    tree.add_command(pay)
+
+    # ---- /config ----
+    conf = app_commands.Group(name="config", description="Botの設定")
+
+    @conf.command(name="channel", description="用途ごとのチャンネルを設定")
+    @app_commands.rename(kind="用途", channel="チャンネル")
+    @app_commands.choices(kind=[app_commands.Choice(name="#receipt（登録）", value="receipt"),
+                                app_commands.Choice(name="#report（週報・月報）", value="report"),
+                                app_commands.Choice(name="#alert（通知）", value="alert")])
+    async def conf_channel(interaction: discord.Interaction, kind: app_commands.Choice[str],
+                           channel: discord.TextChannel):
+        db.set_setting(f"{kind.value}_channel_id", str(channel.id))
+        await interaction.response.send_message(f"✅ {kind.name} を {channel.mention} にしました。")
+
+    @conf.command(name="report_hour", description="週報・月報を送る時刻（時）")
+    @app_commands.rename(hour="時")
+    async def conf_hour(interaction: discord.Interaction, hour: app_commands.Range[int, 0, 23]):
+        db.set_setting("report_hour", str(hour))
+        await interaction.response.send_message(f"✅ 週報・月報は {hour}:00 以降に送ります。")
+
+    @conf.command(name="show", description="今の設定")
+    async def conf_show(interaction: discord.Interaction):
+        if bot.cfg.ai_provider == "gemini":
+            ai_desc = f"Gemini（{bot.ai.model}、無料枠）"
+        else:
+            ai_desc = (f"Claude（読み取り {bot.cfg.model_extract} ／ 軽い処理 {bot.cfg.model_light} ／ "
+                       f"分析 {bot.cfg.model_analysis}）")
+        def ch(k):
+            cid = bot.channel_id(k)
+            return f"<#{cid}>" if cid else "未設定"
+        await interaction.response.send_message(
+            f"#receipt: {ch('receipt')}\n#report: {ch('report')}\n#alert: {ch('alert')}\n"
+            f"レポート時刻: {bot.report_hour()}:00（{bot.cfg.timezone.key}）\n"
+            f"AI: {ai_desc}\n画像の投稿だけで読み取り: {'ON' if bot.cfg.upload_by_message else 'OFF'}",
+            ephemeral=True)
+
+    @conf.command(name="report_now", description="週報・月報を今すぐ送る（テスト用）")
+    @app_commands.rename(kind="種類")
+    @app_commands.choices(kind=[app_commands.Choice(name="週報（先週）", value="weekly"),
+                                app_commands.Choice(name="月報（先月）", value="monthly")])
+    async def conf_report_now(interaction: discord.Interaction, kind: app_commands.Choice[str]):
+        ch = await bot.get_text_channel("report")
+        if not ch:
+            await interaction.response.send_message("#report チャンネルが未設定です。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        today = bot.today()
+        if kind.value == "weekly":
+            rep = await reports.weekly(db, bot.ai, today)
+        else:
+            rep = await reports.monthly(db, bot.ai, *stats.prev_month(today.year, today.month))
+        await send_report(ch, rep)
+        await interaction.followup.send(f"✅ {ch.mention} に送りました。", ephemeral=True)
+
+    tree.add_command(conf)
+

@@ -1,0 +1,15 @@
+# sudo なしで動かす版（systemd --user）。~/.config/systemd/user/ に置く
+[Unit]
+Description=Receipt Kakeibo Discord Bot
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/receipt-kakeibo-bot
+ExecStart=%h/receipt-kakeibo-bot/.venv/bin/python -m kakeibo
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

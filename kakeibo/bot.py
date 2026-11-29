@@ -1,6 +1,7 @@
 """Discord Bot 本体：スラッシュコマンド・画像投稿の受付・定期実行。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -99,11 +100,12 @@ class KakeiboBot(commands.Bot):
         if not media:
             raise AIError("対応していない形式です（JPEG / PNG / WebP / GIF / PDF）。")
         today = self.today()
-        path = save_original(self.cfg.image_dir, data, filename, today)
+        # 画像の保存・縮小はPiだと重いので別スレッドで（その間もボタンに応答できるように）
+        path = await asyncio.to_thread(save_original, self.cfg.image_dir, data, filename, today)
         if media == PDF:
             send, send_type = data, PDF
         else:
-            send, send_type = shrink_for_ai(data, self.cfg.max_image_px)
+            send, send_type = await asyncio.to_thread(shrink_for_ai, data, self.cfg.max_image_px)
         cats = self.db.category_names()
         pays = [r["name"] for r in self.db.payment_methods()]
         try:

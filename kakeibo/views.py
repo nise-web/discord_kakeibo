@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -121,14 +122,45 @@ async def _owner_ok(interaction: discord.Interaction) -> bool:
     return True
 
 
+async def _send(interaction: discord.Interaction, text: str) -> None:
+    """一言だけ返す。応答期限（3秒）を過ぎていても例外にしない。"""
+    try:
+        await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException as ex:
+        log.warning("応答できませんでした（%s）: %s", ex, text)
+
+
+async def _edit(interaction: discord.Interaction, **kwargs) -> None:
+    """ボタンの付いたメッセージを書き換える。
+
+    応答期限（3秒）に間に合わなかったり通信が切れたりしたら、メッセージを直接編集する
+    （こちらは期限がない）。DBはすでに更新済みなので、表示だけ追いつかせる。
+    """
+    try:
+        await interaction.response.edit_message(**kwargs)
+        return
+    except discord.HTTPException as ex:
+        log.warning("応答が間に合わなかったので直接編集します: %s", ex)
+    if interaction.message is None or interaction.message.flags.ephemeral:
+        return  # 自分にだけ見えるメッセージは直接編集できない
+    for _ in range(3):
+        try:
+            await interaction.message.edit(**kwargs)
+            return
+        except discord.HTTPException as ex:
+            log.warning("メッセージの直接編集に失敗: %s", ex)
+            await asyncio.sleep(3)
+
+
 async def _load_pending(interaction: discord.Interaction, entry_id: int):
     bot: KakeiboBot = interaction.client  # type: ignore[assignment]
     e = bot.db.entry(entry_id)
     if not e:
-        await interaction.response.send_message(f"#{entry_id} は見つかりません（削除済み？）", ephemeral=True)
+        await _edit(interaction, content=f"#{entry_id} は見つかりません（削除済み）。", embed=None, view=None)
         return None
     if e["status"] == "confirmed":
-        await interaction.response.send_message(f"#{entry_id} は登録済みです。", ephemeral=True)
+        # 前に押したときに表示の更新だけ失敗していた場合。エラーにせず、登録済みの表示に直す
+        await _edit(interaction, embed=entry_embed(bot, entry_id), view=None)
         return None
     return e
 
@@ -161,12 +193,15 @@ class ConfirmButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], tem
         if not await _load_pending(interaction, self.entry_id):
             return
         if not bot.db.items(self.entry_id):
-            await interaction.response.send_message("品目が1つもありません。", ephemeral=True)
+            await _send(interaction, "品目が1つもありません。")
             return
         from .db import now_iso
         bot.db.update_entry(self.entry_id, status="confirmed", confirmed_at=now_iso())
-        await interaction.response.edit_message(embed=entry_embed(bot, self.entry_id), view=None)
-        await bot.after_confirm(self.entry_id)
+        await _edit(interaction, embed=entry_embed(bot, self.entry_id), view=None)
+        try:
+            await bot.after_confirm(self.entry_id)
+        except Exception:
+            log.exception("予算チェックの通知に失敗 #%s", self.entry_id)
 
 
 class EditBasicButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:basic:(?P<id>\d+)"):
@@ -198,8 +233,7 @@ class DiscardButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], tem
         if not await _load_pending(interaction, self.entry_id):
             return
         bot.delete_entry_with_image(self.entry_id)
-        await interaction.response.edit_message(
-            content=f"🗑 #{self.entry_id} を破棄しました。", embed=None, view=None)
+        await _edit(interaction, content=f"🗑 #{self.entry_id} を破棄しました。", embed=None, view=None)
 
 
 DYNAMIC_ITEMS = (ConfirmButton, EditBasicButton, EditItemsButton, DiscardButton)
@@ -242,15 +276,15 @@ class BasicModal(discord.ui.Modal, title="基本情報を修正"):
                 errors.append(f"支払方法「{self.payment.value}」は未登録です（登録済み: {names}）。"
                               "`/payment add` で追加できます。")
         if errors:
-            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            await _send(interaction, "\n".join(errors))
             return
         db.update_entry(self.entry_id, store=self.store.value.strip(), date=d.isoformat(),
                         total=total, points_used=points, payment_method_id=pid)
         if interaction.message:
-            await interaction.response.edit_message(embed=entry_embed(self.bot, self.entry_id),
-                                                    view=entry_view(self.entry_id))
+            await _edit(interaction, embed=entry_embed(self.bot, self.entry_id),
+                        view=entry_view(self.entry_id))
         else:
-            await interaction.response.send_message("修正しました。", ephemeral=True)
+            await _send(interaction, "修正しました。")
             await refresh_message(self.bot, self.entry_id)
 
 
@@ -314,7 +348,7 @@ class ItemModal(discord.ui.Modal):
         name = self.name.value.strip()
         if self.item is not None and not name:
             db.delete_item(self.item["id"])
-            await interaction.response.edit_message(content=f"「{self.item['name']}」を削除しました。", view=None)
+            await _edit(interaction, content=f"「{self.item['name']}」を削除しました。", view=None)
             await refresh_message(self.bot, self.entry_id)
             return
         price, qty, disc = parse_yen(self.price.value), parse_yen(self.qty.value), parse_yen(self.discount.value or "0")
@@ -329,7 +363,7 @@ class ItemModal(discord.ui.Modal):
         if not cid:
             errors.append(f"カテゴリ「{self.category.value}」はありません（{'、'.join(db.category_names())}）。")
         if errors:
-            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            await _send(interaction, "\n".join(errors))
             return
         if self.item is None:
             db.add_item(self.entry_id, name, qty, price, disc, cid)
@@ -337,8 +371,7 @@ class ItemModal(discord.ui.Modal):
         else:
             db.update_item(self.item["id"], name, qty, price, disc, cid)
             msg = f"「{name}」を修正しました。"
-        await interaction.response.edit_message(content=msg + "（続けて直すときは、もう一度「品目を修正」）",
-                                                view=None)
+        await _edit(interaction, content=msg + "（続けて直すときは、もう一度「品目を修正」）", view=None)
         await refresh_message(self.bot, self.entry_id)
 
 

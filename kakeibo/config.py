@@ -42,6 +42,7 @@ class Config:
     report_hour: int
     upload_by_message: bool
     max_image_px: int
+    queue_dir: Path
 
     @property
     def db_path(self) -> Path:
@@ -74,4 +75,5 @@ def load() -> Config:
         report_hour=_int("REPORT_HOUR", 6) or 0,
         upload_by_message=_bool("UPLOAD_BY_MESSAGE", True),
         max_image_px=_int("MAX_IMAGE_PX", 1568) or 1568,
+        queue_dir=Path(os.getenv("QUEUE_DIR", "~/kakeibo-queue")).expanduser().resolve(),
     )

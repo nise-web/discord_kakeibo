@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -39,6 +41,9 @@ class KakeiboBot(commands.Bot):
         else:
             self.ai = AI(cfg.model_extract, cfg.model_light, cfg.model_analysis)
         cfg.image_dir.mkdir(parents=True, exist_ok=True)
+        cfg.queue_dir.mkdir(parents=True, exist_ok=True)
+        self._quota_blocked_until: datetime | None = None
+        self._queue_lock = asyncio.Lock()
 
     # ---- 共通 ----
     def now(self) -> datetime:
@@ -89,6 +94,8 @@ class KakeiboBot(commands.Bot):
         else:
             await self.tree.sync()
         self.scheduler.start()
+        if not self.queue_watcher.is_running():
+            self.queue_watcher.start()
 
     async def on_ready(self) -> None:
         log.info("ログインしました: %s", self.user)
@@ -166,6 +173,93 @@ class KakeiboBot(commands.Bot):
                     pass
             sent = await message.reply(embed=entry_embed(self, entry_id, notes), view=entry_view(entry_id))
             self.db.update_entry(entry_id, channel_id=sent.channel.id, message_id=sent.id)
+
+    # ---- シャロ経由のキュー取り込み ----
+    # ~/kakeibo-queue に置かれた画像を古い順に読み取り、確認画面を #receipt に出す。
+    # Discord への投稿は bot 本人が行う（on_message は bot 投稿を無視するため、
+    # Webhook 等での転送では処理できないことへの対応）。
+    def _next_quota_reset(self) -> datetime:
+        """Gemini 無料枠の日次リセット（太平洋時間 0時）の次回 + 5分のバッファ。"""
+        pt = ZoneInfo("America/Los_Angeles")
+        now_pt = datetime.now(pt)
+        nxt = datetime(now_pt.year, now_pt.month, now_pt.day, tzinfo=pt) + timedelta(days=1, minutes=5)
+        return nxt.astimezone(self.cfg.timezone)
+
+    @staticmethod
+    def _move_queue_file(path: Path, subdir: str) -> None:
+        dest_dir = path.parent / subdir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / path.name
+        if dest.exists():
+            dest = dest_dir / f"{path.stem}_{int(time.time())}{path.suffix}"
+        path.rename(dest)
+
+    @tasks.loop(minutes=2)
+    async def queue_watcher(self) -> None:
+        if self._queue_lock.locked():
+            return
+        async with self._queue_lock:
+            try:
+                await self._process_queue()
+            except Exception:
+                log.exception("キュー処理でエラー")
+
+    @queue_watcher.before_loop
+    async def _wait_queue_ready(self) -> None:
+        await self.wait_until_ready()
+
+    async def _process_queue(self) -> None:
+        if self._quota_blocked_until is not None:
+            if self.now() < self._quota_blocked_until:
+                return
+            self._quota_blocked_until = None
+        qdir = self.cfg.queue_dir
+        if not qdir.is_dir():
+            return
+        # 書き込み途中のファイルを避けるため、30秒以上更新されていないものだけ対象にする
+        cutoff = time.time() - 30
+        files = sorted(
+            (p for p in qdir.iterdir()
+             if p.is_file() and not p.name.startswith(".")
+             and guess_media_type(p.name, None) and p.stat().st_mtime <= cutoff),
+            key=lambda p: p.name)
+        if not files:
+            return
+        channel = await self.get_text_channel("receipt")
+        if channel is None:
+            return
+        for path in files:
+            if self._quota_blocked_until is not None and self.now() < self._quota_blocked_until:
+                break
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+                if len(data) > MAX_UPLOAD:
+                    raise AIError("ファイルが大きすぎます（20MBまで）。")
+                entry_id, notes = await self.read_receipt(data, path.name, None)
+            except AIError as e:
+                if "回数制限" in str(e):
+                    self._quota_blocked_until = self._next_quota_reset()
+                    log.warning("Gemini 回数制限のためキュー処理を %s まで停止", self._quota_blocked_until)
+                    await channel.send(
+                        f"⏸ 無料枠の回数制限に達したため、キューの残りは "
+                        f"{self._quota_blocked_until:%m/%d %H:%M} 以降に自動で再開します"
+                        f"（残り {len(files) - files.index(path)} 件）。")
+                    break
+                log.warning("キュー取り込み失敗 (%s): %s", path.name, e)
+                await channel.send(f"❌ キュー取り込み失敗（{path.name}）: {e}")
+                self._move_queue_file(path, "failed")
+                continue
+            except Exception:
+                log.exception("キュー取り込み中にエラー (%s)", path.name)
+                await channel.send(f"❌ キュー取り込み中にエラーが起きました（{path.name}）。ログを確認してください。")
+                self._move_queue_file(path, "failed")
+                continue
+            sent = await channel.send(
+                content=f"📥 キューから取り込みました（{path.name}）",
+                embed=entry_embed(self, entry_id, notes), view=entry_view(entry_id))
+            self.db.update_entry(entry_id, channel_id=sent.channel.id, message_id=sent.id)
+            self._move_queue_file(path, "done")
+            log.info("キュー取り込み完了: %s -> entry #%s", path.name, entry_id)
 
     # ---- 定期実行 ----
     @tasks.loop(minutes=10)

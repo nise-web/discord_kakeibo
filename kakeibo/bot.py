@@ -43,6 +43,7 @@ class KakeiboBot(commands.Bot):
         cfg.image_dir.mkdir(parents=True, exist_ok=True)
         cfg.queue_dir.mkdir(parents=True, exist_ok=True)
         self._quota_blocked_until: datetime | None = None
+        self._queue_paused_until: datetime | None = None
         self._queue_lock = asyncio.Lock()
 
     # ---- 共通 ----
@@ -213,6 +214,10 @@ class KakeiboBot(commands.Bot):
             if self.now() < self._quota_blocked_until:
                 return
             self._quota_blocked_until = None
+        if self._queue_paused_until is not None:
+            if self.now() < self._queue_paused_until:
+                return
+            self._queue_paused_until = None
         qdir = self.cfg.queue_dir
         if not qdir.is_dir():
             return
@@ -244,6 +249,12 @@ class KakeiboBot(commands.Bot):
                         f"⏸ 無料枠の回数制限に達したため、キューの残りは "
                         f"{self._quota_blocked_until:%m/%d %H:%M} 以降に自動で再開します"
                         f"（残り {len(files) - files.index(path)} 件）。")
+                    break
+                if any(s in str(e) for s in ("503", "接続できません", "応答が時間内に")):
+                    # 一時的な障害（Gemini の 503・通信エラー等）は失敗扱いにせず、
+                    # ファイルをキューに残して10分後に自動で再試行する
+                    self._queue_paused_until = self.now() + timedelta(minutes=10)
+                    log.warning("一時的なエラーのためキュー処理を10分停止 (%s): %s", path.name, e)
                     break
                 log.warning("キュー取り込み失敗 (%s): %s", path.name, e)
                 await channel.send(f"❌ キュー取り込み失敗（{path.name}）: {e}")

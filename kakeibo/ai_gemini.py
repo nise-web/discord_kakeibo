@@ -12,7 +12,8 @@ from google import genai
 from google.genai import errors, types
 
 from .ai import (ASK_SYSTEM, CATEGORY_SYSTEM, EXTRACT_SCHEMA, EXTRACT_SYSTEM, MONTHLY_SYSTEM,
-                 WEEKLY_SYSTEM, AIError, ask_prompt, category_schema, extract_prompt)
+                 WEEKLY_SYSTEM, AIError, QuotaError, RateLimitError, TransientAIError, ask_prompt,
+                 category_schema, extract_prompt)
 
 log = logging.getLogger(__name__)
 
@@ -73,16 +74,22 @@ class GeminiAI:
                 model=self.model, contents=contents, config=types.GenerateContentConfig(**cfg))
         except errors.APIError as e:
             if e.code == 429:
-                raise AIError("Gemini の無料枠の回数制限に達しました。少し（または翌日まで）待ってください。") from e
+                # 分あたりの制限（…PerMinute…）なら短時間で回復、それ以外は日次の回数制限とみなす
+                detail = " ".join(str(x) for x in (e, getattr(e, "details", None), getattr(e, "message", None))
+                                  if x is not None)
+                cls = RateLimitError if "PerMinute" in detail else QuotaError
+                raise cls("Gemini の無料枠の回数制限に達しました。少し（または翌日まで）待ってください。") from e
             if e.code in (400, 403) and "API key" in str(e):
                 raise AIError("Gemini の APIキーが正しくありません（.env の GEMINI_API_KEY を確認）。") from e
             if e.code == 404:
                 raise AIError(f"Gemini のモデル {self.model} が見つかりません（.env の GEMINI_MODEL を確認）。") from e
+            if e.code in (500, 502, 503, 504):
+                raise TransientAIError(f"Gemini APIエラー（{e.code}）: {e.message}") from e
             raise AIError(f"Gemini APIエラー（{e.code}）: {e.message}") from e
         except TimeoutError as e:
-            raise AIError("Gemini の応答が時間内に返ってきませんでした。") from e
+            raise TransientAIError("Gemini の応答が時間内に返ってきませんでした。") from e
         except Exception as e:  # 通信エラーなど
-            raise AIError(f"Gemini APIに接続できませんでした: {e}") from e
+            raise TransientAIError(f"Gemini APIに接続できませんでした: {e}") from e
         text = resp.text
         if not text:
             reason = resp.candidates[0].finish_reason if resp.candidates else "不明"

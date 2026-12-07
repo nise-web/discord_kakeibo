@@ -18,6 +18,18 @@ class AIError(Exception):
     pass
 
 
+class QuotaError(AIError):
+    """日次の回数制限（翌日リセットまで回復しない）。"""
+
+
+class RateLimitError(AIError):
+    """短時間のレート制限（数十秒〜数分で回復）。"""
+
+
+class TransientAIError(AIError):
+    """一時的な障害（5xx・接続エラー・タイムアウト）。"""
+
+
 def _nullable(t: str, **kw) -> dict:
     return {"type": [t, "null"], **kw}
 
@@ -149,13 +161,15 @@ class AI:
                 **extra,
             )
         except anthropic.RateLimitError as e:
-            raise AIError("APIのレート制限に達しました。少し待ってからやり直してください。") from e
+            raise RateLimitError("APIのレート制限に達しました。少し待ってからやり直してください。") from e
         except anthropic.AuthenticationError as e:
             raise AIError("APIキーが正しくありません（.env の ANTHROPIC_API_KEY を確認）。") from e
         except anthropic.APIStatusError as e:
+            if e.status_code >= 500:
+                raise TransientAIError(f"APIエラー（{e.status_code}）: {e.message}") from e
             raise AIError(f"APIエラー（{e.status_code}）: {e.message}") from e
         except anthropic.APIConnectionError as e:
-            raise AIError("APIに接続できませんでした。") from e
+            raise TransientAIError("APIに接続できませんでした。") from e
 
     async def extract_receipt(self, data: bytes, media_type: str, categories: list[str],
                               payment_methods: list[str], today: str) -> tuple[dict, str]:

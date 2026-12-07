@@ -156,11 +156,33 @@ class KakeiboBot(commands.Bot):
             if not guess_media_type(att.filename, att.content_type):
                 continue
             await message.add_reaction("⏳")
+            data: bytes | None = None
             try:
                 if att.size > MAX_UPLOAD:
                     raise AIError("ファイルが大きすぎます（20MBまで）。")
-                entry_id, notes = await self.read_receipt(await att.read(), att.filename, att.content_type)
+                data = await att.read()
+                if self._quota_blocked():
+                    # 無料枠の制限中はAPIを叩かず、最初からキューに入れる
+                    await self._enqueue_image(data, att.filename)
+                    await message.reply(
+                        f"⏸ 無料枠の回数制限中です。この画像はキューに保存しました。"
+                        f"{self._quota_blocked_until:%m/%d %H:%M} 以降に自動で読み込みます。")
+                    continue
+                entry_id, notes = await self.read_receipt(data, att.filename, att.content_type)
             except AIError as e:
+                if data is not None and "回数制限" in str(e):
+                    # 無料枠切れ：画像をキューに保存し、リセット後に自動で読み込む
+                    self._quota_blocked_until = self._next_quota_reset()
+                    await self._enqueue_image(data, att.filename)
+                    await message.reply(
+                        f"⏸ 無料枠の回数制限に達しました。この画像はキューに保存しました。"
+                        f"{self._quota_blocked_until:%m/%d %H:%M} 以降に自動で読み込みます。")
+                    continue
+                if data is not None and any(s in str(e) for s in ("503", "接続できません", "応答が時間内に")):
+                    # 一時的な障害：キューに保存し、復旧後に自動で読み込む
+                    await self._enqueue_image(data, att.filename)
+                    await message.reply("⏸ AI側が一時的に混み合っています。この画像はキューに保存しました。少し後に自動で読み込みます。")
+                    continue
                 await message.reply(f"❌ {e}")
                 continue
             except Exception:
@@ -185,6 +207,34 @@ class KakeiboBot(commands.Bot):
         now_pt = datetime.now(pt)
         nxt = datetime(now_pt.year, now_pt.month, now_pt.day, tzinfo=pt) + timedelta(days=1, minutes=5)
         return nxt.astimezone(self.cfg.timezone)
+
+    def _quota_blocked(self) -> bool:
+        return self._quota_blocked_until is not None and self.now() < self._quota_blocked_until
+
+    async def _enqueue_image(self, data: bytes, filename: str) -> Path:
+        """その場で読み取れなかった画像をキューに保存する。
+
+        queue_watcher が後から（無料枠のリセット後などに）自動で読み取り、
+        確認画面を #receipt に出す。
+        """
+        qdir = self.cfg.queue_dir
+        stamp = self.now().strftime("%Y%m%d%H%M%S")
+        name = f"{stamp}_discord_{Path(filename).name}"
+        dest = qdir / name
+        suffix = 0
+        while dest.exists():
+            suffix += 1
+            dest = qdir / f"{stamp}_discord_{suffix}_{Path(filename).name}"
+        tmp = qdir / f".tmp_{dest.name}"
+
+        def _write() -> None:
+            qdir.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            tmp.rename(dest)
+
+        await asyncio.to_thread(_write)
+        log.info("キューに保存しました: %s", dest.name)
+        return dest
 
     @staticmethod
     def _move_queue_file(path: Path, subdir: str) -> None:
@@ -211,7 +261,7 @@ class KakeiboBot(commands.Bot):
 
     async def _process_queue(self) -> None:
         if self._quota_blocked_until is not None:
-            if self.now() < self._quota_blocked_until:
+            if self._quota_blocked():
                 return
             self._quota_blocked_until = None
         if self._queue_paused_until is not None:
@@ -234,7 +284,7 @@ class KakeiboBot(commands.Bot):
         if channel is None:
             return
         for path in files:
-            if self._quota_blocked_until is not None and self.now() < self._quota_blocked_until:
+            if self._quota_blocked():
                 break
             try:
                 data = await asyncio.to_thread(path.read_bytes)
@@ -377,9 +427,28 @@ def register_commands(bot: KakeiboBot) -> None:
             await interaction.response.send_message("ファイルが大きすぎます（20MBまで）。", ephemeral=True)
             return
         await interaction.response.defer(thinking=True)
+        data = await file.read()
+        if bot._quota_blocked():
+            await bot._enqueue_image(data, file.filename)
+            await interaction.followup.send(
+                f"⏸ 無料枠の回数制限中です。この画像はキューに保存しました。"
+                f"{bot._quota_blocked_until:%m/%d %H:%M} 以降に自動で読み込みます。")
+            return
         try:
-            entry_id, notes = await bot.read_receipt(await file.read(), file.filename, file.content_type)
+            entry_id, notes = await bot.read_receipt(data, file.filename, file.content_type)
         except AIError as e:
+            if "回数制限" in str(e):
+                bot._quota_blocked_until = bot._next_quota_reset()
+                await bot._enqueue_image(data, file.filename)
+                await interaction.followup.send(
+                    f"⏸ 無料枠の回数制限に達しました。この画像はキューに保存しました。"
+                    f"{bot._quota_blocked_until:%m/%d %H:%M} 以降に自動で読み込みます。")
+                return
+            if any(s in str(e) for s in ("503", "接続できません", "応答が時間内に")):
+                await bot._enqueue_image(data, file.filename)
+                await interaction.followup.send(
+                    "⏸ AI側が一時的に混み合っています。この画像はキューに保存しました。少し後に自動で読み込みます。")
+                return
             await interaction.followup.send(f"❌ {e}")
             return
         msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),

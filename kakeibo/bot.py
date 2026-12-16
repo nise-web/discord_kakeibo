@@ -14,13 +14,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from . import reports, stats
+from . import subscriptions as subs
 from .ai import AI, AIError, QuotaError, RateLimitError, TransientAIError
 from .config import Config
 from .db import DB, PAYMENT_KINDS
 from .imaging import PDF, guess_media_type, save_original, shrink_for_ai
 from .processing import normalize
-from .util import parse_date, parse_month
-from .views import DYNAMIC_ITEMS, DeleteConfirmView, entry_embed, entry_view
+from .util import parse_date, parse_future_date, parse_month
+from .views import (DYNAMIC_ITEMS, DeleteConfirmView, entry_embed, entry_view,
+                    subscription_charge_embed, subscription_charge_view)
 
 log = logging.getLogger("kakeibo")
 
@@ -407,6 +409,7 @@ class KakeiboBot(commands.Bot):
     async def scheduler(self) -> None:
         try:
             await self._run_reports()
+            await self._run_subscriptions()
             await self._remind_pending()
         except Exception:
             log.exception("定期処理でエラー")
@@ -435,9 +438,109 @@ class KakeiboBot(commands.Bot):
             if not self.db.was_notified("monthly_report", key):
                 ch = await self.get_text_channel("report")
                 if ch:
-                    rep = await reports.monthly(self.db, self.ai, y, m)
+                    rep = await reports.monthly(self.db, self.ai, y, m, today=today)
                     await send_report(ch, rep)
                     self.db.log_notification("monthly_report", key)
+
+    async def _run_subscriptions(self) -> None:
+        """請求前・無料期間終了前の通知と、請求日の確認待ち作成。
+
+        レポート時刻より前には動かさない。Botが止まっていた日があっても、
+        起動後の定期処理で過ぎた請求日を拾う。同じ請求日はDBのUNIQUE制約で
+        二重に作らない。
+        """
+        now = self.now()
+        if now.hour < self.report_hour():
+            return
+        today = now.date()
+        rows = self.db.subscriptions(include_cancelled=True)
+
+        # ---- 事前通知（#alert） ----
+        notices: list[tuple[str, str, str]] = []  # kind, target, line
+        for r in rows:
+            if r["status"] != "active":
+                continue
+            next_date = date.fromisoformat(r["next_billing_date"])
+            days = (next_date - today).days
+            if 0 < days <= 3:
+                threshold = 1 if days == 1 else 3
+                when = "明日" if days == 1 else f"{days}日後"
+                notices.append((
+                    f"sub_reminder{threshold}", f"{r['id']}:{next_date.isoformat()}",
+                    f"🔁 **{r['name']}** の請求が{when}（{next_date:%m/%d}）です：¥{r['amount']:,}",
+                ))
+            if r["trial_end_date"]:
+                trial_end = date.fromisoformat(r["trial_end_date"])
+                trial_days = (trial_end - today).days
+                if 0 <= trial_days <= 7:
+                    threshold = 0 if trial_days == 0 else 1 if trial_days == 1 else 3 if trial_days <= 3 else 7
+                    when = "今日" if trial_days == 0 else "明日" if trial_days == 1 else f"{trial_days}日後"
+                    line = (f"⚠️ **{r['name']}** の無料期間が{when}（{trial_end:%m/%d}）に終わります。"
+                            f"その後の請求額は ¥{r['amount']:,}／{subs.cycle_label(r['interval_months'])} です。")
+                    if r["cancel_url"]:
+                        line += f" [解約・管理ページ]({r['cancel_url']})"
+                    notices.append((f"sub_trial{threshold}", f"{r['id']}:{trial_end.isoformat()}", line))
+        notices = [n for n in notices if not self.db.was_notified(n[0], n[1])]
+        if notices:
+            ch = await self.get_text_channel("alert")
+            if ch:
+                try:
+                    # Discordの2000字制限に収まるよう分けて送る
+                    chunk = ""
+                    for _, _, line in notices:
+                        if chunk and len(chunk) + len(line) + 1 > 1900:
+                            await ch.send(chunk)
+                            chunk = ""
+                        chunk = f"{chunk}\n{line}" if chunk else line
+                    if chunk:
+                        await ch.send(chunk)
+                except discord.HTTPException:
+                    log.exception("サブスク事前通知の送信に失敗")
+                else:
+                    for kind, target, _ in notices:
+                        self.db.log_notification(kind, target)
+
+        # ---- 請求日の確認待ち（#receipt） ----
+        to_post: dict[int, object] = {}
+        for r in rows:
+            if r["status"] != "active":
+                continue
+            next_date = date.fromisoformat(r["next_billing_date"])
+            created_count = 0
+            while next_date <= today and created_count < 24:
+                charge, _created = self.db.create_subscription_charge(r["id"], next_date)
+                if charge["status"] == "pending" and not charge["message_id"]:
+                    to_post[charge["id"]] = charge
+                next_date = subs.next_billing_date(
+                    next_date, int(r["interval_months"]), int(r["anchor_day"]))
+                created_count += 1
+            if next_date.isoformat() != r["next_billing_date"]:
+                self.db.update_subscription(r["id"], next_billing_date=next_date)
+        # チャンネル未設定・送信失敗で残った確認待ちも再送する
+        for charge in self.db.pending_subscription_charges():
+            if not charge["message_id"]:
+                to_post.setdefault(charge["id"], charge)
+        if not to_post:
+            return
+        ch = await self.get_text_channel("receipt")
+        if not ch:
+            return
+        for charge_id in sorted(to_post):
+            charge = self.db.subscription_charge(charge_id)
+            if not charge or charge["status"] != "pending" or charge["message_id"]:
+                continue
+            try:
+                sent = await ch.send(
+                    content="🔁 サブスクの請求日です。実際に請求されたか確認してください。",
+                    embed=subscription_charge_embed(self, charge_id),
+                    view=subscription_charge_view(charge_id),
+                )
+            except discord.HTTPException:
+                log.exception("サブスク請求確認の送信に失敗 #%s", charge_id)
+                continue
+            self.db.update_subscription_charge_message(charge_id, sent.channel.id, sent.id)
+            if charge["entry_id"]:
+                self.db.update_entry(charge["entry_id"], channel_id=sent.channel.id, message_id=sent.id)
 
     async def _remind_pending(self) -> None:
         # created_at と同じ（システムのローカル時刻）基準で比べる
@@ -449,11 +552,12 @@ class KakeiboBot(commands.Bot):
         ch = await self.get_text_channel("alert")
         if not ch:
             return
-        lines = ["⏰ 未確定のままのレシートがあります。確認して「登録」か「破棄」を押してください。"]
+        lines = ["⏰ 未確定のままの登録があります。確認してボタンを押してください。"]
         for r in rows:
             link = (f"https://discord.com/channels/{ch.guild.id}/{r['channel_id']}/{r['message_id']}"
                     if r["message_id"] and getattr(ch, "guild", None) else "")
-            lines.append(f"・#{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
+            kind = "🔁 サブスク" if r["source"] == "subscription" else "🧾"
+            lines.append(f"・{kind} #{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
             self.db.log_notification("pending_reminder", str(r["id"]))
         await ch.send("\n".join(lines)[:2000])
 
@@ -464,6 +568,111 @@ async def send_report(channel, rep: reports.Report) -> None:
     if files:
         em.set_image(url=f"attachment://{rep.images[0][0]}")
     await channel.send(embed=em, files=files)
+
+
+def help_embeds(topic: str = "all") -> list[discord.Embed]:
+    """`/help` の本文。項目ごとに分け、DiscordのEmbed制限内に収める。"""
+    receipt = discord.Embed(title="🧾 レシート・支出の登録", color=discord.Color.blurple())
+    receipt.add_field(
+        name="登録する",
+        value=(
+            "・`#receipt` にレシート・領収書・注文画面の画像/PDFを貼る\n"
+            "・`/receipt 画像` でファイルを指定して読み取る\n"
+            "・`/add 金額:1200 内容:ランチ` で手入力（カテゴリ・支払方法・日付は省略可）\n"
+            "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。"
+        ),
+        inline=False,
+    )
+    receipt.add_field(
+        name="見る・消す",
+        value="`/list` 最近の登録　`/show ID` 詳細と元画像　`/delete ID` 確認付き削除",
+        inline=False,
+    )
+    receipt.add_field(
+        name="AIの無料枠が切れたとき",
+        value="画像は捨てずにキューへ保存し、枠が戻ったら自動で読み取って確認画面を出します。",
+        inline=False,
+    )
+
+    summary = discord.Embed(title="📊 集計・予算", color=discord.Color.blurple())
+    summary.add_field(
+        name="集計",
+        value=(
+            "`/summary` 今月の集計とグラフ（`年月:2026-11` / `先月` も可）\n"
+            "`/ask 質問` 集計をもとにAIへ質問\n"
+            "`/budget カテゴリ 金額` 月予算を設定（金額0で解除）"
+        ),
+        inline=False,
+    )
+    summary.add_field(
+        name="分類",
+        value=(
+            "`/category list・add・rename・move` カテゴリ管理\n"
+            "`/payment list・add・edit` 支払方法管理"
+        ),
+        inline=False,
+    )
+    summary.add_field(
+        name="自動レポート",
+        value="週報は毎週月曜、月報は毎月1日に `#report` へ送ります。予算の80%・100%・ペース超過は `#alert` へ通知します。",
+        inline=False,
+    )
+
+    sub = discord.Embed(title="🔁 サブスク管理", color=discord.Color.blurple())
+    sub.add_field(
+        name="登録・一覧",
+        value=(
+            "`/sub add 名前:Google AI Pro 金額:720 次回請求日:2027-01-12 周期:毎月`\n"
+            "カテゴリ・支払方法・無料期間終了日・解約URL・メモも付けられます。\n"
+            "`/sub list` 次回請求順＋今後30日・月換算・年換算　`/sub show ID` 詳細と請求履歴"
+        ),
+        inline=False,
+    )
+    sub.add_field(
+        name="請求日の変更・編集",
+        value=(
+            "`/sub edit ID 次回請求日:2027-02-15` で次回請求日を変更できます。"
+            "`2/15` や `15日` と書くと、次に来るその日になります。\n"
+            "名前・金額・周期・カテゴリ・支払方法・無料期間終了日・解約URL・メモも同じコマンドで変更できます。"
+            "支払方法・無料期間・URL・メモを消すときは `なし` と入れてください。\n"
+            "毎月31日請求は、2月は月末、3月は31日に戻ります。"
+        ),
+        inline=False,
+    )
+    sub.add_field(
+        name="止める・再開する",
+        value=(
+            "`/sub pause ID` 一時停止　`/sub resume ID` 再開（次回請求日の指定も可）\n"
+            "`/sub cancel ID` 解約済みにする　`/sub delete ID 確認:true` 契約自体を削除"
+        ),
+        inline=False,
+    )
+    sub.add_field(
+        name="通知と請求日の確認",
+        value=(
+            "請求3日前・前日に `#alert` へ通知します。無料期間終了は7日前・3日前・前日・当日にも通知します。\n"
+            "請求日には `#receipt` に確認画面が出ます。**登録／金額を修正して登録／今回は請求なし／解約した** "
+            "から選んでください。自動では確定しません。"
+        ),
+        inline=False,
+    )
+
+    config = discord.Embed(title="⚙️ 設定", color=discord.Color.blurple())
+    config.add_field(
+        name="チャンネルと時刻",
+        value=(
+            "`/config channel 用途 チャンネル` #receipt・#report・#alert の割り当て\n"
+            "`/config report_hour 時` 週報・月報とサブスク通知を始める時刻\n"
+            "`/config show` 現在の設定　`/config report_now 種類` レポートを今すぐ送信"
+        ),
+        inline=False,
+    )
+    config.set_footer(text="項目を絞る: /help レシート / 集計 / サブスク / 設定")
+
+    all_embeds = {"receipt": receipt, "summary": summary, "sub": sub, "config": config}
+    if topic in all_embeds:
+        return [all_embeds[topic]]
+    return [receipt, summary, sub, config]
 
 
 # =====================================================================
@@ -497,6 +706,21 @@ def register_commands(bot: KakeiboBot) -> None:
     async def payment_ac(_: discord.Interaction, current: str):
         return [app_commands.Choice(name=r["name"], value=r["name"])
                 for r in db.payment_methods() if current.lower() in r["name"].lower()][:25]
+
+    # ---- /help ----
+    @tree.command(name="help", description="このBotの使い方を表示する")
+    @app_commands.rename(topic="項目")
+    @app_commands.choices(topic=[
+        app_commands.Choice(name="すべて", value="all"),
+        app_commands.Choice(name="レシート", value="receipt"),
+        app_commands.Choice(name="集計", value="summary"),
+        app_commands.Choice(name="サブスク", value="sub"),
+        app_commands.Choice(name="設定", value="config"),
+    ])
+    async def help_cmd(interaction: discord.Interaction,
+                       topic: app_commands.Choice[str] | None = None):
+        await interaction.response.send_message(
+            embeds=help_embeds(topic.value if topic else "all"), ephemeral=True)
 
     # ---- /receipt ----
     @tree.command(name="receipt", description="レシート・領収書・注文画面（画像/PDF）を読み取る")
@@ -585,7 +809,7 @@ def register_commands(bot: KakeiboBot) -> None:
         lines = []
         for r in rows:
             st = "📝" if r["status"] == "pending" else "✅"
-            src = {"receipt": "🧾", "manual": "✍️", "online": "🛒"}.get(r["source"], "")
+            src = {"receipt": "🧾", "manual": "✍️", "online": "🛒", "subscription": "🔁"}.get(r["source"], "")
             lines.append(f"{st} `#{r['id']:>4}` {r['date']} {src} {(r['store'] or '（店名なし）')[:20]}"
                          f"　**¥{r['total']:,}**　{r['payment_name'] or ''}")
         em = discord.Embed(title=f"最近の登録（{len(rows)}件）", description="\n".join(lines)[:4096])
@@ -612,7 +836,13 @@ def register_commands(bot: KakeiboBot) -> None:
             files.append(discord.File(p, filename=f"receipt_{entry_id}{p.suffix}"))
             if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
                 em.set_image(url=f"attachment://receipt_{entry_id}{p.suffix}")
-        view = entry_view(entry_id) if e["status"] == "pending" else discord.utils.MISSING
+        charge = db.subscription_charge_by_entry(entry_id)
+        if e["status"] != "pending":
+            view = discord.utils.MISSING
+        elif charge and charge["status"] == "pending":
+            view = subscription_charge_view(charge["id"])
+        else:
+            view = entry_view(entry_id)
         await interaction.response.send_message(embed=em, files=files, view=view)
 
     # ---- /delete ----
@@ -636,7 +866,7 @@ def register_commands(bot: KakeiboBot) -> None:
             await interaction.response.send_message("年月の形式が正しくありません（例: 2026-11）。", ephemeral=True)
             return
         await interaction.response.defer(thinking=True)
-        rep = await reports.monthly(db, bot.ai, *ym, with_ai=False)
+        rep = await reports.monthly(db, bot.ai, *ym, with_ai=False, today=bot.today())
         em = discord.Embed(title=rep.title, description=rep.body[:4096], color=discord.Color.blurple())
         files = [discord.File(buf, filename=name) for name, buf in rep.images]
         if files:
@@ -667,6 +897,13 @@ def register_commands(bot: KakeiboBot) -> None:
             "今月の値引きが多い店": dict(stats.top_discount_stores(db, cur, 5)),
             "今月の予算": [{k: b[k] for k in ("category", "budget", "spent")}
                         for b in stats.budget_status(db, today.year, today.month)],
+            "サブスク": [
+                {"名前": r["name"], "金額": r["amount"], "周期か月": r["interval_months"],
+                 "次回請求日": r["next_billing_date"], "状態": r["status"],
+                 "カテゴリ": r["category_name"], "支払方法": r["payment_name"]}
+                for r in db.subscriptions(include_cancelled=True)
+            ],
+            "サブスク月換算固定費": subs.monthly_equivalent(db.subscriptions(include_cancelled=True)),
             "未確定の件数": db.q1("SELECT COUNT(*) AS n FROM entries WHERE status='pending'")["n"],
         }
         try:
@@ -696,6 +933,343 @@ def register_commands(bot: KakeiboBot) -> None:
             f"・{b['category']}: ¥{b['spent']:,} / ¥{b['budget']:,}（{b['rate'] * 100:.0f}%）"
             for b in status] or ["（予算なし）"])
         await interaction.response.send_message("\n".join(lines))
+
+    # ---- /sub ----
+    sub_group = app_commands.Group(name="sub", description="サブスクリプションの管理")
+    cycle_choices = [
+        app_commands.Choice(name="毎月", value=1),
+        app_commands.Choice(name="2か月ごと", value=2),
+        app_commands.Choice(name="3か月ごと", value=3),
+        app_commands.Choice(name="6か月ごと", value=6),
+        app_commands.Choice(name="毎年", value=12),
+    ]
+    sub_status_label = {"active": "有効", "paused": "一時停止中", "cancelled": "解約済み"}
+
+    def sub_choices(current: str, statuses: set[str] | None = None):
+        out = []
+        for r in db.subscriptions(include_cancelled=True):
+            if statuses and r["status"] not in statuses:
+                continue
+            label = f"#{r['id']} {r['name']}（{sub_status_label[r['status']]}）"
+            if current and current.lower() not in label.lower():
+                continue
+            out.append(app_commands.Choice(name=label[:100], value=r["id"]))
+            if len(out) >= 25:
+                break
+        return out
+
+    async def sub_ac(_: discord.Interaction, current: str):
+        return sub_choices(current)
+
+    async def sub_active_ac(_: discord.Interaction, current: str):
+        return sub_choices(current, {"active"})
+
+    async def sub_resume_ac(_: discord.Interaction, current: str):
+        return sub_choices(current, {"paused", "cancelled"})
+
+    async def sub_cancel_ac(_: discord.Interaction, current: str):
+        return sub_choices(current, {"active", "paused"})
+
+    def sub_embed(r, today: date) -> discord.Embed:
+        next_date = date.fromisoformat(r["next_billing_date"])
+        days = (next_date - today).days
+        when = "今日" if days == 0 else f"あと{days}日" if days > 0 else f"{-days}日前"
+        color = {"active": discord.Color.blurple(), "paused": discord.Color.orange(),
+                 "cancelled": discord.Color.greyple()}[r["status"]]
+        em = discord.Embed(title=f"🔁 #{r['id']} {r['name']}"[:256], color=color)
+        em.add_field(name="金額・周期",
+                     value=f"¥{r['amount']:,}／{subs.cycle_label(r['interval_months'])}")
+        em.add_field(name="次回請求日", value=f"{next_date:%Y-%m-%d}（{when}）")
+        em.add_field(name="状態", value=sub_status_label[r["status"]])
+        em.add_field(name="カテゴリ", value=r["category_name"] or "未分類")
+        em.add_field(name="支払方法", value=r["payment_name"] or "未設定")
+        if r["trial_end_date"]:
+            em.add_field(name="無料期間終了", value=r["trial_end_date"])
+        if r["cancel_url"]:
+            em.add_field(name="解約・管理ページ", value=r["cancel_url"][:1024], inline=False)
+        if r["memo"]:
+            em.add_field(name="メモ", value=r["memo"][:1024], inline=False)
+        return em
+
+    def valid_sub_url(url: str | None) -> bool:
+        return not url or url.startswith(("https://", "http://"))
+
+    @sub_group.command(name="add", description="サブスクを登録する")
+    @app_commands.rename(name="名前", amount="金額", next_billing_date="次回請求日",
+                         interval_months="周期", category="カテゴリ", payment="支払方法",
+                         trial_end_date="無料期間終了日", cancel_url="解約url", memo="メモ")
+    @app_commands.describe(
+        amount="1回あたりの税込金額", next_billing_date="2027-01-12 / 1/12 / 12日",
+        category="省略でその他", payment="登録済みの支払方法",
+        trial_end_date="2027-01-12 / 1/12 / 12日", cancel_url="解約・管理ページのURL")
+    @app_commands.choices(interval_months=cycle_choices)
+    @app_commands.autocomplete(category=category_ac, payment=payment_ac)
+    async def sub_add(interaction: discord.Interaction,
+                      name: app_commands.Range[str, 1, 100],
+                      amount: app_commands.Range[int, 0, 100_000_000],
+                      next_billing_date: str,
+                      interval_months: app_commands.Choice[int],
+                      category: str | None = None, payment: str | None = None,
+                      trial_end_date: str | None = None, cancel_url: str | None = None,
+                      memo: str | None = None):
+        today = bot.today()
+        next_date = parse_future_date(next_billing_date, today)
+        trial_date = parse_future_date(trial_end_date, today) if trial_end_date else None
+        cid = db.category_id(category) if category else db.other_category_id()
+        pid = db.find_payment_method(payment) if payment else None
+        errors = []
+        if not next_date:
+            errors.append("次回請求日の形式が正しくありません（例: 2027-01-12 / 1/12 / 12日）。")
+        if trial_end_date and not trial_date:
+            errors.append("無料期間終了日の形式が正しくありません。")
+        if category and not cid:
+            errors.append(f"カテゴリ「{category}」はありません。")
+        if payment and not pid:
+            errors.append(f"支払方法「{payment}」は未登録です。`/payment add` で追加してください。")
+        if not valid_sub_url(cancel_url):
+            errors.append("解約URLは http:// または https:// で始めてください。")
+        if errors:
+            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            return
+        sub_id = db.create_subscription({
+            "name": name, "amount": amount, "interval_months": interval_months.value,
+            "next_billing_date": next_date, "category_id": cid, "payment_method_id": pid,
+            "trial_end_date": trial_date, "cancel_url": cancel_url, "memo": memo,
+        })
+        r = db.subscription(sub_id)
+        note = ""
+        if next_date <= today:
+            note = "\n請求日を過ぎているため、次の定期処理で確認画面を出します。"
+        await interaction.response.send_message(
+            f"✅ サブスクを登録しました。{note}", embed=sub_embed(r, today))
+
+    @sub_group.command(name="list", description="サブスク一覧と固定費の合計")
+    @app_commands.rename(include_cancelled="解約済みも表示")
+    async def sub_list(interaction: discord.Interaction, include_cancelled: bool = False):
+        today = bot.today()
+        all_rows = db.subscriptions(include_cancelled=True)
+        rows = all_rows if include_cancelled else [r for r in all_rows if r["status"] != "cancelled"]
+        if not rows:
+            await interaction.response.send_message(
+                "サブスクはまだ登録されていません。`/sub add` で登録できます。", ephemeral=True)
+            return
+        next_amount, next_count = subs.scheduled_next_days(all_rows, today, 30)
+        lines = []
+        for r in rows:
+            next_date = date.fromisoformat(r["next_billing_date"])
+            days = (next_date - today).days
+            when = "今日" if days == 0 else f"あと{days}日" if days > 0 else f"{-days}日前"
+            mark = {"active": "🔁", "paused": "⏸️", "cancelled": "🛑"}[r["status"]]
+            trial = f"　無料期間〜{r['trial_end_date']}" if r["trial_end_date"] else ""
+            lines.append(
+                f"{mark} `#{r['id']}` **{r['name'][:40]}**　¥{r['amount']:,}／"
+                f"{subs.cycle_label(r['interval_months'])}　次回 {next_date:%Y-%m-%d}（{when}）"
+                f"　[{r['category_name'] or '未分類'}]{trial}")
+        body = "\n".join(lines)
+        if len(body) > 3500:
+            body = body[:3500] + "\n…（多いため省略。`/sub show ID` で個別に確認できます）"
+        em = discord.Embed(title="🔁 サブスク一覧", description=body, color=discord.Color.blurple())
+        em.add_field(name="今後30日の請求予定", value=f"¥{next_amount:,}（{next_count}回）")
+        em.add_field(name="月換算固定費", value=f"¥{subs.monthly_equivalent(all_rows):,}")
+        em.add_field(name="年換算", value=f"¥{subs.annual_equivalent(all_rows):,}")
+        em.set_footer(text="請求日変更は /sub edit ID 次回請求日:2027-02-15")
+        await interaction.response.send_message(embed=em)
+
+    @sub_group.command(name="show", description="サブスクの詳細と請求履歴")
+    @app_commands.rename(subscription_id="id")
+    @app_commands.autocomplete(subscription_id=sub_ac)
+    async def sub_show(interaction: discord.Interaction, subscription_id: int):
+        r = db.subscription(subscription_id)
+        if not r:
+            await interaction.response.send_message(f"#{subscription_id} は見つかりません。", ephemeral=True)
+            return
+        em = sub_embed(r, bot.today())
+        charges = db.subscription_charges(subscription_id, 5)
+        if charges:
+            label = {"pending": "📝 確認待ち", "confirmed": "✅ 登録済み",
+                     "skipped": "⏭️ 請求なし", "cancelled": "🛑 解約"}
+            em.add_field(
+                name="最近の請求",
+                value="\n".join(
+                    f"・{c['billing_date']}　¥{c['amount']:,}　{label[c['status']]}"
+                    for c in charges),
+                inline=False)
+        await interaction.response.send_message(embed=em)
+
+    @sub_group.command(name="edit", description="サブスクの請求日・金額などを変更する")
+    @app_commands.rename(subscription_id="id", name="名前", amount="金額",
+                         next_billing_date="次回請求日", interval_months="周期",
+                         category="カテゴリ", payment="支払方法",
+                         trial_end_date="無料期間終了日", cancel_url="解約url", memo="メモ")
+    @app_commands.describe(
+        next_billing_date="2027-02-15 / 2/15 / 15日",
+        payment="消すときは「なし」", trial_end_date="消すときは「なし」",
+        cancel_url="消すときは「なし」", memo="消すときは「なし」")
+    @app_commands.choices(interval_months=cycle_choices)
+    @app_commands.autocomplete(subscription_id=sub_ac, category=category_ac, payment=payment_ac)
+    async def sub_edit(interaction: discord.Interaction, subscription_id: int,
+                       name: str | None = None,
+                       amount: int | None = None,
+                       next_billing_date: str | None = None,
+                       interval_months: app_commands.Choice[int] | None = None,
+                       category: str | None = None, payment: str | None = None,
+                       trial_end_date: str | None = None, cancel_url: str | None = None,
+                       memo: str | None = None):
+        r = db.subscription(subscription_id)
+        if not r:
+            await interaction.response.send_message(f"#{subscription_id} は見つかりません。", ephemeral=True)
+            return
+        if all(v is None for v in (name, amount, next_billing_date, interval_months, category,
+                                   payment, trial_end_date, cancel_url, memo)):
+            await interaction.response.send_message("変更する項目を1つ以上指定してください。", ephemeral=True)
+            return
+        today = bot.today()
+        fields: dict = {}
+        errors = []
+        if name is not None:
+            if not 1 <= len(name.strip()) <= 100:
+                errors.append("名前は1〜100文字で入力してください。")
+            else:
+                fields["name"] = name.strip()
+        if amount is not None:
+            if not 0 <= amount <= 100_000_000:
+                errors.append("金額は0〜100,000,000円で入力してください。")
+            else:
+                fields["amount"] = amount
+        if interval_months is not None:
+            fields["interval_months"] = interval_months.value
+        if next_billing_date is not None:
+            next_date = parse_future_date(next_billing_date, today)
+            if not next_date:
+                errors.append("次回請求日の形式が正しくありません（例: 2027-02-15 / 2/15 / 15日）。")
+            else:
+                fields["next_billing_date"] = next_date
+                fields["anchor_day"] = next_date.day
+        if category is not None:
+            cid = db.category_id(category)
+            if not cid:
+                errors.append(f"カテゴリ「{category}」はありません。")
+            else:
+                fields["category_id"] = cid
+        if payment is not None:
+            if payment.strip() in ("なし", "-", "未設定"):
+                fields["payment_method_id"] = None
+            else:
+                pid = db.find_payment_method(payment)
+                if not pid:
+                    errors.append(f"支払方法「{payment}」は未登録です。")
+                else:
+                    fields["payment_method_id"] = pid
+        if trial_end_date is not None:
+            if trial_end_date.strip() in ("なし", "-", "未設定"):
+                fields["trial_end_date"] = None
+            else:
+                trial_date = parse_future_date(trial_end_date, today)
+                if not trial_date:
+                    errors.append("無料期間終了日の形式が正しくありません。")
+                else:
+                    fields["trial_end_date"] = trial_date
+        if cancel_url is not None:
+            if cancel_url.strip() in ("なし", "-", "未設定"):
+                fields["cancel_url"] = None
+            elif not valid_sub_url(cancel_url.strip()):
+                errors.append("解約URLは http:// または https:// で始めてください。")
+            else:
+                fields["cancel_url"] = cancel_url.strip()
+        if memo is not None:
+            fields["memo"] = None if memo.strip() in ("なし", "-", "未設定") else memo.strip()
+        if errors:
+            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            return
+        db.update_subscription(subscription_id, **fields)
+        updated = db.subscription(subscription_id)
+        notes = []
+        if next_billing_date is not None:
+            notes.append("次回請求日を変更しました。以後の請求もこの日を基準にします。")
+            if updated["status"] == "active" and date.fromisoformat(updated["next_billing_date"]) <= today:
+                notes.append("請求日を過ぎているため、次の定期処理で確認画面を出します。")
+            if updated["status"] != "active":
+                notes.append(f"現在は{sub_status_label[updated['status']]}のため、再開するまで請求確認は出しません。")
+        if any(c["status"] == "pending" for c in db.subscription_charges(subscription_id, 20)):
+            notes.append("既に出ている確認待ちの請求は変更されません。")
+        await interaction.response.send_message(
+            "✅ 変更しました。" + ("\n" + "\n".join(notes) if notes else ""),
+            embed=sub_embed(updated, today))
+
+    @sub_group.command(name="pause", description="サブスクを一時停止する")
+    @app_commands.rename(subscription_id="id")
+    @app_commands.autocomplete(subscription_id=sub_active_ac)
+    async def sub_pause(interaction: discord.Interaction, subscription_id: int):
+        r = db.subscription(subscription_id)
+        if not r or r["status"] != "active":
+            await interaction.response.send_message("有効なサブスクが見つかりません。", ephemeral=True)
+            return
+        db.update_subscription(subscription_id, status="paused")
+        await interaction.response.send_message(
+            "⏸️ 一時停止しました。既に出ている確認待ちはそのまま処理できます。",
+            embed=sub_embed(db.subscription(subscription_id), bot.today()))
+
+    @sub_group.command(name="resume", description="一時停止・解約済みのサブスクを再開する")
+    @app_commands.rename(subscription_id="id", next_billing_date="次回請求日")
+    @app_commands.describe(next_billing_date="省略時は、過ぎた分を飛ばして次に来る請求日")
+    @app_commands.autocomplete(subscription_id=sub_resume_ac)
+    async def sub_resume(interaction: discord.Interaction, subscription_id: int,
+                         next_billing_date: str | None = None):
+        r = db.subscription(subscription_id)
+        if not r or r["status"] == "active":
+            await interaction.response.send_message("再開できるサブスクが見つかりません。", ephemeral=True)
+            return
+        today = bot.today()
+        if next_billing_date:
+            next_date = parse_future_date(next_billing_date, today)
+            if not next_date:
+                await interaction.response.send_message("次回請求日の形式が正しくありません。", ephemeral=True)
+                return
+            anchor = next_date.day
+        else:
+            next_date = subs.advance_until(
+                date.fromisoformat(r["next_billing_date"]), int(r["interval_months"]),
+                int(r["anchor_day"]), today)
+            anchor = int(r["anchor_day"])
+        db.update_subscription(subscription_id, status="active", next_billing_date=next_date,
+                               anchor_day=anchor, cancelled_at=None)
+        await interaction.response.send_message(
+            "✅ 再開しました。", embed=sub_embed(db.subscription(subscription_id), today))
+
+    @sub_group.command(name="cancel", description="サブスクを解約済みにする")
+    @app_commands.rename(subscription_id="id")
+    @app_commands.autocomplete(subscription_id=sub_cancel_ac)
+    async def sub_cancel(interaction: discord.Interaction, subscription_id: int):
+        r = db.subscription(subscription_id)
+        if not r or r["status"] == "cancelled":
+            await interaction.response.send_message("解約できるサブスクが見つかりません。", ephemeral=True)
+            return
+        from .db import now_iso
+        db.update_subscription(subscription_id, status="cancelled", cancelled_at=now_iso())
+        await interaction.response.send_message(
+            "🛑 解約済みにしました。今後の通知と請求確認は出しません。"
+            "既に出ている確認待ちがあれば、最後の請求として処理できます。",
+            embed=sub_embed(db.subscription(subscription_id), bot.today()))
+
+    @sub_group.command(name="delete", description="サブスクの契約自体を削除する")
+    @app_commands.rename(subscription_id="id", confirm="確認")
+    @app_commands.describe(confirm="削除する場合は true")
+    @app_commands.autocomplete(subscription_id=sub_ac)
+    async def sub_delete(interaction: discord.Interaction, subscription_id: int, confirm: bool = False):
+        r = db.subscription(subscription_id)
+        if not r:
+            await interaction.response.send_message(f"#{subscription_id} は見つかりません。", ephemeral=True)
+            return
+        if not confirm:
+            await interaction.response.send_message(
+                f"#{subscription_id}「{r['name']}」を削除します。確定済みの支出は家計簿に残りますが、"
+                "契約と請求履歴、未処理の確認待ちは消えます。よければ `確認:true` を付けて実行してください。",
+                ephemeral=True)
+            return
+        db.delete_subscription(subscription_id)
+        await interaction.response.send_message(f"🗑️ #{subscription_id}「{r['name']}」を削除しました。")
+
+    tree.add_command(sub_group)
 
     # ---- /category ----
     cat = app_commands.Group(name="category", description="カテゴリの追加・変更")
@@ -820,7 +1394,7 @@ def register_commands(bot: KakeiboBot) -> None:
         if kind.value == "weekly":
             rep = await reports.weekly(db, bot.ai, today)
         else:
-            rep = await reports.monthly(db, bot.ai, *stats.prev_month(today.year, today.month))
+            rep = await reports.monthly(db, bot.ai, *stats.prev_month(today.year, today.month), today=today)
         await send_report(ch, rep)
         await interaction.followup.send(f"✅ {ch.mention} に送りました。", ephemeral=True)
 

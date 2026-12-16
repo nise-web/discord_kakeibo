@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from . import charts, stats
+from . import subscriptions as subs
 from .ai import AI, AIError
 from .db import DB
 
@@ -72,7 +73,8 @@ async def weekly(db: DB, ai: AI | None, today: date) -> Report:
     return Report(title=f"📅 週報 {p.start:%Y/%m/%d}〜{p.end:%m/%d}", body="\n".join(lines))
 
 
-async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = True) -> Report:
+async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = True,
+                  today: date | None = None) -> Report:
     """year/month の月報（/summary でも使う）。"""
     p = stats.month_period(year, month)
     py, pm = stats.prev_month(year, month)
@@ -85,6 +87,16 @@ async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = 
     stores = stats.top_stores(db, p, 5)
     pays = stats.by_payment(db, p)
     budgets = stats.budget_status(db, year, month)
+    sub_rows = db.subscriptions(include_cancelled=True)
+    sub_confirmed = db.q1(
+        "SELECT COALESCE(SUM(total),0) AS amount, COUNT(*) AS n FROM entries "
+        "WHERE status='confirmed' AND source='subscription' AND date BETWEEN ? AND ?",
+        p.args,
+    )
+    sub_monthly = subs.monthly_equivalent(sub_rows)
+    sub_annual = subs.annual_equivalent(sub_rows)
+    sub_next_amount, sub_next_count = subs.scheduled_next_days(sub_rows, today or date.today(), 30)
+    sub_active_count = sum(1 for r in sub_rows if r["status"] == "active")
 
     lines = [
         f"**合計**: ¥{total:,}（{stats.entry_count(db, p)}件）",
@@ -103,6 +115,14 @@ async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = 
                   *[f"{i}. {n}: ¥{s:,}（{c}回）" for i, (n, s, c) in enumerate(stores, 1)]]
     if budgets:
         lines += ["", "**予算の消化率**", *_budget_lines(budgets)]
+    if sub_rows or sub_confirmed["n"]:
+        lines += [
+            "",
+            "**🔁 サブスク**",
+            f"・この月の確定請求: ¥{sub_confirmed['amount']:,}（{sub_confirmed['n']}件）",
+            f"・現在の月換算固定費: ¥{sub_monthly:,}（年換算 ¥{sub_annual:,}、有効 {sub_active_count}件）",
+            f"・今後30日の請求予定: ¥{sub_next_amount:,}（{sub_next_count}回）",
+        ]
 
     images = []
     colors = charts.category_colors(db.category_names())
@@ -122,7 +142,10 @@ async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = 
                 "値引き合計": disc, "値引きが多い店": dict(disc_stores),
                 "よく使った店": [{"店": n, "金額": s, "回数": c} for n, s, c in stores],
                 "支払方法別": dict(pays),
-                "予算": [{k: b[k] for k in ("category", "budget", "spent")} for b in budgets]}
+                "予算": [{k: b[k] for k in ("category", "budget", "spent")} for b in budgets],
+                "サブスク": {"この月の確定請求": sub_confirmed["amount"],
+                            "現在の月換算固定費": sub_monthly,
+                            "今後30日の請求予定": sub_next_amount}}
         try:
             lines += ["", "**🤖 分析と改善の提案**", await ai.comment("monthly", data)]
         except AIError as e:

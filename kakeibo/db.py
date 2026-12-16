@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS entries (
     date TEXT NOT NULL,                 -- YYYY-MM-DD
     store TEXT NOT NULL DEFAULT '',
     total INTEGER NOT NULL DEFAULT 0,   -- 税込合計（ポイント利用前）
-    source TEXT NOT NULL CHECK (source IN ('receipt','manual','online')),
+    source TEXT NOT NULL CHECK (source IN ('receipt','manual','online','subscription')),
     payment_method_id INTEGER REFERENCES payment_methods(id),
     points_used INTEGER NOT NULL DEFAULT 0,
     image_path TEXT,
@@ -79,6 +79,46 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+SUBSCRIPTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    interval_months INTEGER NOT NULL CHECK (interval_months BETWEEN 1 AND 60),
+    next_billing_date TEXT NOT NULL,       -- YYYY-MM-DD
+    anchor_day INTEGER NOT NULL CHECK (anchor_day BETWEEN 1 AND 31),
+    category_id INTEGER REFERENCES categories(id),
+    payment_method_id INTEGER REFERENCES payment_methods(id),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','cancelled')),
+    trial_end_date TEXT,
+    cancel_url TEXT,
+    memo TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    cancelled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_status_date
+    ON subscriptions(status, next_billing_date);
+CREATE TABLE IF NOT EXISTS subscription_charges (
+    id INTEGER PRIMARY KEY,
+    subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    billing_date TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','confirmed','skipped','cancelled')),
+    entry_id INTEGER REFERENCES entries(id) ON DELETE SET NULL,
+    channel_id INTEGER,
+    message_id INTEGER,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE (subscription_id, billing_date)
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_charges_status
+    ON subscription_charges(status, billing_date);
+CREATE INDEX IF NOT EXISTS idx_subscription_charges_entry
+    ON subscription_charges(entry_id);
+"""
+
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -93,7 +133,67 @@ class DB:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate_entries_source()
+        self.conn.executescript(SUBSCRIPTION_SCHEMA)
         self._seed()
+
+    def _migrate_entries_source(self) -> None:
+        """旧DBの entries.source に 'subscription' を追加する。
+
+        SQLite は CHECK 制約だけを変更できないため、IDと既存データを保って
+        テーブルを作り直す。items / discounts は名前で entries を参照するので、
+        作り直し後は新しいテーブルを指す。
+        """
+        row = self.q1("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries'")
+        if not row or "'subscription'" in (row["sql"] or ""):
+            return
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN;
+                CREATE TABLE entries_new (
+                    id INTEGER PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    store TEXT NOT NULL DEFAULT '',
+                    total INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL
+                        CHECK (source IN ('receipt','manual','online','subscription')),
+                    payment_method_id INTEGER REFERENCES payment_methods(id),
+                    points_used INTEGER NOT NULL DEFAULT 0,
+                    image_path TEXT,
+                    ai_raw TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','confirmed')),
+                    created_at TEXT NOT NULL,
+                    confirmed_at TEXT,
+                    channel_id INTEGER,
+                    message_id INTEGER
+                );
+                INSERT INTO entries_new(
+                    id, date, store, total, source, payment_method_id, points_used,
+                    image_path, ai_raw, status, created_at, confirmed_at, channel_id, message_id)
+                SELECT id, date, store, total, source, payment_method_id, points_used,
+                       image_path, ai_raw, status, created_at, confirmed_at, channel_id, message_id
+                FROM entries;
+                DROP TABLE entries;
+                ALTER TABLE entries_new RENAME TO entries;
+                CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(date);
+                CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
+                """
+            )
+            bad = self.q("PRAGMA foreign_key_check")
+            if bad:
+                self.conn.rollback()
+                raise RuntimeError(f"entries migration broke foreign keys: {bad!r}")
+            self.conn.commit()
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def _seed(self) -> None:
         with self.conn:
@@ -336,6 +436,15 @@ class DB:
 
     def delete_entry(self, entry_id: int) -> None:
         with self.conn:
+            # サブスクの確認待ちを手で消した場合は、その回の請求なしとして閉じる。
+            # 確定済みの請求履歴は、支出だけ消えても履歴として残す。
+            self.conn.execute(
+                "UPDATE subscription_charges SET entry_id=NULL, "
+                "status=CASE WHEN status='pending' THEN 'skipped' ELSE status END, "
+                "resolved_at=CASE WHEN status='pending' THEN ? ELSE resolved_at END "
+                "WHERE entry_id=?",
+                (now_iso(), entry_id),
+            )
             self.conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
 
     def recent_entries(self, limit: int) -> list[sqlite3.Row]:
@@ -352,6 +461,219 @@ class DB:
             "SELECT * FROM entries WHERE status='pending' AND created_at <= ? ORDER BY id",
             (older_than_iso,),
         )
+
+    # ---- subscriptions ----
+    @staticmethod
+    def _date_text(value: date | str | None) -> str | None:
+        if value is None:
+            return None
+        return value.isoformat() if isinstance(value, date) else str(value)
+
+    def create_subscription(self, data: dict) -> int:
+        next_date = self._date_text(data["next_billing_date"])
+        assert next_date is not None
+        anchor = int(data.get("anchor_day") or date.fromisoformat(next_date).day)
+        now = now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO subscriptions(name, amount, interval_months, next_billing_date, "
+                "anchor_day, category_id, payment_method_id, status, trial_end_date, cancel_url, "
+                "memo, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    data["name"].strip(), int(data["amount"]), int(data["interval_months"]),
+                    next_date, anchor, data.get("category_id"), data.get("payment_method_id"),
+                    data.get("status") or "active", self._date_text(data.get("trial_end_date")),
+                    data.get("cancel_url") or None, data.get("memo") or None, now, now,
+                ),
+            )
+        return int(cur.lastrowid)
+
+    def subscription(self, subscription_id: int) -> sqlite3.Row | None:
+        return self.q1(
+            "SELECT s.*, c.name AS category_name, p.name AS payment_name "
+            "FROM subscriptions s "
+            "LEFT JOIN categories c ON c.id=s.category_id "
+            "LEFT JOIN payment_methods p ON p.id=s.payment_method_id "
+            "WHERE s.id=?",
+            (subscription_id,),
+        )
+
+    def subscriptions(self, include_cancelled: bool = False) -> list[sqlite3.Row]:
+        where = "" if include_cancelled else "WHERE s.status != 'cancelled'"
+        return self.q(
+            "SELECT s.*, c.name AS category_name, p.name AS payment_name "
+            "FROM subscriptions s "
+            "LEFT JOIN categories c ON c.id=s.category_id "
+            "LEFT JOIN payment_methods p ON p.id=s.payment_method_id "
+            f"{where} "
+            "ORDER BY CASE s.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, "
+            "s.next_billing_date, s.id"
+        )
+
+    def update_subscription(self, subscription_id: int, **fields: Any) -> bool:
+        allowed = {"name", "amount", "interval_months", "next_billing_date", "anchor_day",
+                   "category_id", "payment_method_id", "status", "trial_end_date",
+                   "cancel_url", "memo", "cancelled_at"}
+        keys = [k for k in fields if k in allowed]
+        if not keys:
+            return self.subscription(subscription_id) is not None
+        values = []
+        for k in keys:
+            v = fields[k]
+            if k in ("next_billing_date", "trial_end_date", "cancelled_at"):
+                v = self._date_text(v)
+            values.append(v)
+        with self.conn:
+            cur = self.conn.execute(
+                f"UPDATE subscriptions SET {', '.join(k + '=?' for k in keys)}, updated_at=? WHERE id=?",
+                [*values, now_iso(), subscription_id],
+            )
+        return cur.rowcount > 0
+
+    def delete_subscription(self, subscription_id: int) -> bool:
+        """契約と請求履歴を消す。確定済みの支出 entries は家計簿に残す。"""
+        with self.conn:
+            pending_entries = [r["entry_id"] for r in self.q(
+                "SELECT entry_id FROM subscription_charges "
+                "WHERE subscription_id=? AND status='pending' AND entry_id IS NOT NULL",
+                (subscription_id,),
+            )]
+            for entry_id in pending_entries:
+                self.conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
+            cur = self.conn.execute("DELETE FROM subscriptions WHERE id=?", (subscription_id,))
+        return cur.rowcount > 0
+
+    def subscription_charge(self, charge_id: int) -> sqlite3.Row | None:
+        return self.q1(
+            "SELECT ch.*, s.name AS subscription_name, s.status AS subscription_status, "
+            "s.next_billing_date, s.interval_months, s.anchor_day, s.cancel_url, s.memo, "
+            "c.name AS category_name, p.name AS payment_name "
+            "FROM subscription_charges ch "
+            "JOIN subscriptions s ON s.id=ch.subscription_id "
+            "LEFT JOIN categories c ON c.id=s.category_id "
+            "LEFT JOIN payment_methods p ON p.id=s.payment_method_id "
+            "WHERE ch.id=?",
+            (charge_id,),
+        )
+
+    def subscription_charge_by_entry(self, entry_id: int) -> sqlite3.Row | None:
+        row = self.q1("SELECT id FROM subscription_charges WHERE entry_id=?", (entry_id,))
+        return self.subscription_charge(row["id"]) if row else None
+
+    def subscription_charges(self, subscription_id: int, limit: int = 5) -> list[sqlite3.Row]:
+        return self.q(
+            "SELECT * FROM subscription_charges WHERE subscription_id=? "
+            "ORDER BY billing_date DESC, id DESC LIMIT ?",
+            (subscription_id, limit),
+        )
+
+    def pending_subscription_charges(self) -> list[sqlite3.Row]:
+        rows = self.q(
+            "SELECT id FROM subscription_charges WHERE status='pending' ORDER BY billing_date, id"
+        )
+        return [r for r in (self.subscription_charge(row["id"]) for row in rows) if r is not None]
+
+    def create_subscription_charge(self, subscription_id: int, billing_date: date | str) -> tuple[sqlite3.Row, bool]:
+        """請求日の確認待ちを1回だけ作る。既にあればそれを返し、支出は増やさない。"""
+        billing = self._date_text(billing_date)
+        assert billing is not None
+        existing = self.q1(
+            "SELECT id FROM subscription_charges WHERE subscription_id=? AND billing_date=?",
+            (subscription_id, billing),
+        )
+        if existing:
+            charge = self.subscription_charge(existing["id"])
+            assert charge is not None
+            return charge, False
+        sub = self.subscription(subscription_id)
+        if not sub:
+            raise KeyError(f"subscription {subscription_id} not found")
+        amount = int(sub["amount"])
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO entries(date, store, total, source, payment_method_id, points_used, "
+                "status, created_at) VALUES (?,?,?,?,?,0,'pending',?)",
+                (billing, sub["name"], amount, "subscription", sub["payment_method_id"], now_iso()),
+            )
+            entry_id = int(cur.lastrowid)
+            self.conn.execute(
+                "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, "
+                "tax_rate, category_id) VALUES (?,0,?,1,?,0,?,10,?)",
+                (entry_id, sub["name"], amount, amount, sub["category_id"]),
+            )
+            cur = self.conn.execute(
+                "INSERT INTO subscription_charges(subscription_id, billing_date, amount, entry_id, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (subscription_id, billing, amount, entry_id, now_iso()),
+            )
+            charge_id = int(cur.lastrowid)
+        charge = self.subscription_charge(charge_id)
+        assert charge is not None
+        return charge, True
+
+    def update_subscription_charge_message(self, charge_id: int, channel_id: int, message_id: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE subscription_charges SET channel_id=?, message_id=? WHERE id=?",
+                (channel_id, message_id, charge_id),
+            )
+
+    def confirm_subscription_charge(self, charge_id: int, amount: int | None = None,
+                                    billing_date: date | str | None = None,
+                                    apply_future_amount: bool = False) -> bool:
+        """確認待ちを確定する。二重押しでは False を返して何も変えない。"""
+        charge = self.subscription_charge(charge_id)
+        if not charge or charge["status"] != "pending" or not charge["entry_id"]:
+            return False
+        new_amount = int(charge["amount"] if amount is None else amount)
+        new_date = self._date_text(billing_date) or charge["billing_date"]
+        now = now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE subscription_charges SET status='confirmed', amount=?, billing_date=?, "
+                "resolved_at=? WHERE id=? AND status='pending'",
+                (new_amount, new_date, now, charge_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            self.conn.execute(
+                "UPDATE entries SET date=?, total=?, status='confirmed', confirmed_at=? WHERE id=?",
+                (new_date, new_amount, now, charge["entry_id"]),
+            )
+            self.conn.execute(
+                "UPDATE items SET list_price=?, discount=0, paid=? WHERE entry_id=?",
+                (new_amount, new_amount, charge["entry_id"]),
+            )
+            if apply_future_amount:
+                self.conn.execute(
+                    "UPDATE subscriptions SET amount=?, updated_at=? WHERE id=?",
+                    (new_amount, now, charge["subscription_id"]),
+                )
+        return True
+
+    def skip_subscription_charge(self, charge_id: int, cancel_subscription: bool = False) -> bool:
+        """その回は請求なしとして閉じる。未確定の支出は残さない。"""
+        charge = self.subscription_charge(charge_id)
+        if not charge or charge["status"] != "pending":
+            return False
+        now = now_iso()
+        status = "cancelled" if cancel_subscription else "skipped"
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE subscription_charges SET status=?, entry_id=NULL, resolved_at=? "
+                "WHERE id=? AND status='pending'",
+                (status, now, charge_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            if charge["entry_id"]:
+                self.conn.execute("DELETE FROM entries WHERE id=?", (charge["entry_id"],))
+            if cancel_subscription:
+                self.conn.execute(
+                    "UPDATE subscriptions SET status='cancelled', cancelled_at=?, updated_at=? WHERE id=?",
+                    (now, now, charge["subscription_id"]),
+                )
+        return True
 
     # ---- notification_log ----
     def was_notified(self, kind: str, target: str) -> bool:

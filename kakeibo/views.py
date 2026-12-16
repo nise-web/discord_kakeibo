@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-SOURCE_LABEL = {"receipt": "レシート", "manual": "手入力", "online": "ネット"}
+SOURCE_LABEL = {"receipt": "レシート", "manual": "手入力", "online": "ネット",
+                "subscription": "サブスク"}
 
 
 def _trim(s: str, n: int) -> str:
@@ -87,7 +88,10 @@ def entry_embed(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None
     if warns:
         em.add_field(name="確認してください", value=_trim("\n".join(warns), 1024), inline=False)
     if not confirmed:
-        em.set_footer(text="※は軽減税率8% ／ 内容を確認して「登録」を押してください")
+        if e["source"] == "subscription":
+            em.set_footer(text="請求されたら「登録」、請求がなければ「今回は請求なし」を押してください")
+        else:
+            em.set_footer(text="※は軽減税率8% ／ 内容を確認して「登録」を押してください")
     return em
 
 
@@ -99,7 +103,13 @@ async def refresh_message(bot: "KakeiboBot", entry_id: int, notes: list[str] | N
     try:
         ch = bot.get_channel(e["channel_id"]) or await bot.fetch_channel(e["channel_id"])
         msg = await ch.fetch_message(e["message_id"])
-        view = None if e["status"] == "confirmed" else entry_view(entry_id)
+        charge = bot.db.subscription_charge_by_entry(entry_id)
+        if e["status"] == "confirmed":
+            view = None
+        elif charge and charge["status"] == "pending":
+            view = subscription_charge_view(charge["id"])
+        else:
+            view = entry_view(entry_id)
         await msg.edit(embed=entry_embed(bot, entry_id, notes), view=view)
     except discord.HTTPException as ex:
         log.warning("確認メッセージの更新に失敗 #%s: %s", entry_id, ex)
@@ -236,7 +246,184 @@ class DiscardButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], tem
         await _edit(interaction, content=f"🗑 #{self.entry_id} を破棄しました。", embed=None, view=None)
 
 
-DYNAMIC_ITEMS = (ConfirmButton, EditBasicButton, EditItemsButton, DiscardButton)
+# ---- サブスク請求の確認 ----
+
+def subscription_charge_embed(bot: "KakeiboBot", charge_id: int) -> discord.Embed:
+    charge = bot.db.subscription_charge(charge_id)
+    if charge is None:
+        return discord.Embed(title="サブスク請求が見つかりません", color=discord.Color.red())
+    if charge["entry_id"] and bot.db.entry(charge["entry_id"]):
+        em = entry_embed(bot, charge["entry_id"])
+        title_label = "サブスク請求の確認" if charge["status"] == "pending" else "登録済み"
+        em.title = _trim(f"🔁 {title_label}　{charge['subscription_name']}", 256)
+    else:
+        label = {"skipped": "今回は請求なし", "cancelled": "解約済み",
+                 "confirmed": "登録済み", "pending": "確認待ち"}.get(charge["status"], charge["status"])
+        em = discord.Embed(
+            title=_trim(f"🔁 {label}　{charge['subscription_name']}", 256),
+            description=f"請求予定日: {charge['billing_date']}\n金額: **¥{charge['amount']:,}**",
+            color=discord.Color.green() if charge["status"] == "confirmed" else discord.Color.greyple(),
+        )
+    if charge["status"] == "pending":
+        em.add_field(name="次回請求予定", value=charge["next_billing_date"], inline=True)
+        if charge["cancel_url"]:
+            em.add_field(name="解約・管理ページ", value=_trim(charge["cancel_url"], 1024), inline=False)
+        if charge["memo"]:
+            em.add_field(name="メモ", value=_trim(charge["memo"], 1024), inline=False)
+    elif charge["subscription_status"] == "active":
+        em.add_field(name="次回請求予定", value=charge["next_billing_date"], inline=True)
+    return em
+
+
+def subscription_charge_view(charge_id: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(SubConfirmButton(charge_id))
+    v.add_item(SubEditConfirmButton(charge_id))
+    v.add_item(SubSkipButton(charge_id))
+    v.add_item(SubCancelButton(charge_id))
+    return v
+
+
+async def _load_pending_charge(interaction: discord.Interaction, charge_id: int):
+    bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+    charge = bot.db.subscription_charge(charge_id)
+    if not charge:
+        await _edit(interaction, content="このサブスク請求は見つかりません（削除済み）。",
+                    embed=None, view=None)
+        return None
+    if charge["status"] != "pending":
+        await _edit(interaction, embed=subscription_charge_embed(bot, charge_id), view=None)
+        return None
+    return charge
+
+
+class _SubButton:
+    action = ""
+    label = ""
+    style = discord.ButtonStyle.secondary
+    emoji: str | None = None
+
+    def __init__(self, charge_id: int):
+        self.charge_id = charge_id
+        super().__init__(discord.ui.Button(
+            label=self.label, style=self.style, emoji=self.emoji,
+            custom_id=f"kb:{self.action}:{charge_id}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match: re.Match[str]):
+        return cls(int(match["id"]))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _owner_ok(interaction)
+
+
+class SubConfirmButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
+                       template=r"kb:subconfirm:(?P<id>\d+)"):
+    action, label, style, emoji = "subconfirm", "登録", discord.ButtonStyle.success, "✅"
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        charge = await _load_pending_charge(interaction, self.charge_id)
+        if not charge:
+            return
+        if not bot.db.confirm_subscription_charge(self.charge_id):
+            await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
+            return
+        await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
+        try:
+            await bot.after_confirm(charge["entry_id"])
+        except Exception:
+            log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", self.charge_id)
+
+
+class SubEditConfirmButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
+                           template=r"kb:subedit:(?P<id>\d+)"):
+    action, label, emoji = "subedit", "金額を修正して登録", "✏️"
+
+    async def callback(self, interaction: discord.Interaction):
+        charge = await _load_pending_charge(interaction, self.charge_id)
+        if charge:
+            await interaction.response.send_modal(
+                SubscriptionChargeModal(interaction.client, charge))
+
+
+class SubSkipButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
+                    template=r"kb:subskip:(?P<id>\d+)"):
+    action, label, emoji = "subskip", "今回は請求なし", "⏭️"
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        if not await _load_pending_charge(interaction, self.charge_id):
+            return
+        bot.db.skip_subscription_charge(self.charge_id)
+        await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
+
+
+class SubCancelButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
+                      template=r"kb:subcancel:(?P<id>\d+)"):
+    action, label, style, emoji = "subcancel", "解約した", discord.ButtonStyle.danger, "🛑"
+
+    async def callback(self, interaction: discord.Interaction):
+        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+        if not await _load_pending_charge(interaction, self.charge_id):
+            return
+        bot.db.skip_subscription_charge(self.charge_id, cancel_subscription=True)
+        await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
+
+
+class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修正して登録"):
+    def __init__(self, bot: "KakeiboBot", charge):
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.charge_id = charge["id"]
+        self.entry_id = charge["entry_id"]
+        self.amount = discord.ui.TextInput(
+            label="実際の請求額（円）", default=str(charge["amount"]), max_length=12)
+        self.billing_date = discord.ui.TextInput(
+            label="実際の請求日（YYYY-MM-DD）", default=charge["billing_date"], max_length=20)
+        self.apply_future = discord.ui.TextInput(
+            label="今後もこの金額にする？（はい／いいえ）", default="いいえ", max_length=10)
+        for x in (self.amount, self.billing_date, self.apply_future):
+            self.add_item(x)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        amount = parse_yen(self.amount.value)
+        d = parse_date(self.billing_date.value, self.bot.today())
+        apply_text = self.apply_future.value.strip().lower()
+        errors = []
+        if amount is None or amount < 0:
+            errors.append("請求額は0以上の数字で入力してください。")
+        if not d:
+            errors.append("請求日の形式が正しくありません。")
+        if apply_text not in ("はい", "いいえ", "yes", "no", "y", "n"):
+            errors.append("「今後もこの金額にする？」は、はい／いいえで入力してください。")
+        if errors:
+            await _send(interaction, "\n".join(errors))
+            return
+        try:
+            ok = self.bot.db.confirm_subscription_charge(
+                self.charge_id, amount=amount, billing_date=d,
+                apply_future_amount=apply_text in ("はい", "yes", "y"))
+        except Exception:
+            log.exception("サブスク請求の修正登録に失敗 #%s", self.charge_id)
+            await _send(interaction, "登録できませんでした。同じ請求日の履歴が既にある可能性があります。")
+            return
+        if not ok:
+            await _send(interaction, "この請求は既に処理済みです。")
+            return
+        if interaction.message:
+            await _edit(interaction, embed=subscription_charge_embed(self.bot, self.charge_id), view=None)
+        else:
+            await _send(interaction, "登録しました。")
+            await refresh_message(self.bot, self.entry_id)
+        try:
+            await self.bot.after_confirm(self.entry_id)
+        except Exception:
+            log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", self.charge_id)
+
+
+DYNAMIC_ITEMS = (ConfirmButton, EditBasicButton, EditItemsButton, DiscardButton,
+                 SubConfirmButton, SubEditConfirmButton, SubSkipButton, SubCancelButton)
 
 
 # ---- 基本情報の Modal ----

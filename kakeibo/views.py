@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from .fx import ExchangeRateError, merge_conversion_memo, resolve_amount_input
 from .processing import check_totals
 from .util import parse_date, parse_yen
 
@@ -378,7 +379,7 @@ class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修�
         self.charge_id = charge["id"]
         self.entry_id = charge["entry_id"]
         self.amount = discord.ui.TextInput(
-            label="実際の請求額（円）", default=str(charge["amount"]), max_length=12)
+            label="実際の請求額（円／$22）", default=str(charge["amount"]), max_length=20)
         self.billing_date = discord.ui.TextInput(
             label="実際の請求日（YYYY-MM-DD）", default=charge["billing_date"], max_length=20)
         self.apply_future = discord.ui.TextInput(
@@ -387,35 +388,51 @@ class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修�
             self.add_item(x)
 
     async def on_submit(self, interaction: discord.Interaction):
-        amount = parse_yen(self.amount.value)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         d = parse_date(self.billing_date.value, self.bot.today())
         apply_text = self.apply_future.value.strip().lower()
+        apply_future = apply_text in ("はい", "yes", "y")
         errors = []
-        if amount is None or amount < 0:
-            errors.append("請求額は0以上の数字で入力してください。")
+        resolved = None
+        try:
+            resolved = await resolve_amount_input(self.amount.value)
+        except (ValueError, ExchangeRateError) as e:
+            errors.append(str(e))
         if not d:
             errors.append("請求日の形式が正しくありません。")
         if apply_text not in ("はい", "いいえ", "yes", "no", "y", "n"):
             errors.append("「今後もこの金額にする？」は、はい／いいえで入力してください。")
         if errors:
-            await _send(interaction, "\n".join(errors))
+            await interaction.followup.send("\n".join(errors), ephemeral=True)
             return
+        assert resolved is not None
         try:
             ok = self.bot.db.confirm_subscription_charge(
-                self.charge_id, amount=amount, billing_date=d,
-                apply_future_amount=apply_text in ("はい", "yes", "y"))
+                self.charge_id, amount=resolved.yen, billing_date=d,
+                apply_future_amount=apply_future)
         except Exception:
             log.exception("サブスク請求の修正登録に失敗 #%s", self.charge_id)
-            await _send(interaction, "登録できませんでした。同じ請求日の履歴が既にある可能性があります。")
+            await interaction.followup.send(
+                "登録できませんでした。同じ請求日の履歴が既にある可能性があります。",
+                ephemeral=True)
             return
         if not ok:
-            await _send(interaction, "この請求は既に処理済みです。")
+            await interaction.followup.send("この請求は既に処理済みです。", ephemeral=True)
             return
+        if apply_future and resolved.note:
+            charge = self.bot.db.subscription_charge(self.charge_id)
+            sub = self.bot.db.subscription(charge["subscription_id"]) if charge else None
+            if sub:
+                self.bot.db.update_subscription(
+                    sub["id"], memo=merge_conversion_memo(sub["memo"], resolved.note))
         if interaction.message:
-            await _edit(interaction, embed=subscription_charge_embed(self.bot, self.charge_id), view=None)
+            await interaction.message.edit(
+                embed=subscription_charge_embed(self.bot, self.charge_id), view=None)
         else:
-            await _send(interaction, "登録しました。")
             await refresh_message(self.bot, self.entry_id)
+        await interaction.followup.send(
+            "登録しました。" + (f"\n{resolved.note}" if resolved.note else ""),
+            ephemeral=True)
         try:
             await self.bot.after_confirm(self.entry_id)
         except Exception:

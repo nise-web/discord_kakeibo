@@ -18,6 +18,7 @@ from . import subscriptions as subs
 from .ai import AI, AIError, QuotaError, RateLimitError, TransientAIError
 from .config import Config
 from .db import DB, PAYMENT_KINDS
+from .fx import ExchangeRateError, merge_conversion_memo, resolve_amount_input
 from .imaging import PDF, guess_media_type, save_original, shrink_for_ai
 from .processing import normalize
 from .util import parse_date, parse_future_date, parse_month
@@ -579,6 +580,7 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
             "・`#receipt` にレシート・領収書・注文画面の画像/PDFを貼る\n"
             "・`/receipt 画像` でファイルを指定して読み取る\n"
             "・`/add 金額:1200 内容:ランチ` で手入力（カテゴリ・支払方法・日付は省略可）\n"
+            "金額は `$22` / `22USD` / `22ドル` と入れると、最新為替で円換算します。\n"
             "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。"
         ),
         inline=False,
@@ -623,6 +625,8 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
         name="登録・一覧",
         value=(
             "`/sub add 名前:Google AI Pro 金額:720 次回請求日:2027-01-12 周期:毎月`\n"
+            "金額は `720` のほか `$22` / `22USD` / `11.86ドル` でも入力でき、"
+            "入力時点の最新為替で円換算して、レートと日付をメモに残します。\n"
             "カテゴリ・支払方法・無料期間終了日・解約URL・メモも付けられます。\n"
             "`/sub list` 次回請求順＋今後30日・月換算・年換算　`/sub show ID` 詳細と請求履歴"
         ),
@@ -634,6 +638,7 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
             "`/sub edit ID 次回請求日:2027-02-15` で次回請求日を変更できます。"
             "`2/15` や `15日` と書くと、次に来るその日になります。\n"
             "名前・金額・周期・カテゴリ・支払方法・無料期間終了日・解約URL・メモも同じコマンドで変更できます。"
+            "金額変更でも `$22` のようなドル入力が使えます。"
             "支払方法・無料期間・URL・メモを消すときは `なし` と入れてください。\n"
             "毎月31日請求は、2月は月末、3月は31日に戻ります。"
         ),
@@ -652,7 +657,7 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
         value=(
             "請求3日前・前日に `#alert` へ通知します。無料期間終了は7日前・3日前・前日・当日にも通知します。\n"
             "請求日には `#receipt` に確認画面が出ます。**登録／金額を修正して登録／今回は請求なし／解約した** "
-            "から選んでください。自動では確定しません。"
+            "から選んでください。金額修正でもドル入力でき、その時点の為替で円換算します。自動では確定しません。"
         ),
         inline=False,
     )
@@ -756,11 +761,11 @@ def register_commands(bot: KakeiboBot) -> None:
     # ---- /add ----
     @tree.command(name="add", description="手入力で支出を登録する")
     @app_commands.rename(amount="金額", content="内容", category="カテゴリ", payment="支払方法", day="日付")
-    @app_commands.describe(amount="税込の金額", content="何に使ったか（例: ランチ）",
+    @app_commands.describe(amount="税込金額（720 / $22 / 22USD / 22ドル）", content="何に使ったか（例: ランチ）",
                            category="省略するとAIが推定", payment="支払方法",
                            day="YYYY-MM-DD / MM/DD / 昨日（省略で今日）")
     @app_commands.autocomplete(category=category_ac, payment=payment_ac)
-    async def add(interaction: discord.Interaction, amount: app_commands.Range[int, 0, 100_000_000],
+    async def add(interaction: discord.Interaction, amount: str,
                   content: str, category: str | None = None, payment: str | None = None,
                   day: str | None = None):
         today = bot.today()
@@ -780,6 +785,14 @@ def register_commands(bot: KakeiboBot) -> None:
             return
         await interaction.response.defer(thinking=True)
         notes = []
+        try:
+            resolved = await resolve_amount_input(amount)
+        except (ValueError, ExchangeRateError) as e:
+            await interaction.followup.send(str(e), ephemeral=True)
+            return
+        amount_yen = resolved.yen
+        if resolved.note:
+            notes.append(resolved.note)
         if not category:
             try:
                 category = await bot.ai.guess_category(content, "", db.category_names())
@@ -789,9 +802,9 @@ def register_commands(bot: KakeiboBot) -> None:
                 notes.append(f"カテゴリはAIの推定です: {category}")
             else:
                 category = "その他"
-        entry = {"date": d.isoformat(), "store": content, "total": amount, "source": "manual",
+        entry = {"date": d.isoformat(), "store": content, "total": amount_yen, "source": "manual",
                  "payment_method_id": pid, "points_used": 0}
-        item = {"name": content, "quantity": 1, "list_price": amount, "discount": 0, "paid": amount,
+        item = {"name": content, "quantity": 1, "list_price": amount_yen, "discount": 0, "paid": amount_yen,
                 "tax_rate": 10, "category_id": db.category_id(category) or db.other_category_id()}
         entry_id = db.create_entry(entry, [item], [])
         msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),
@@ -999,19 +1012,20 @@ def register_commands(bot: KakeiboBot) -> None:
                          interval_months="周期", category="カテゴリ", payment="支払方法",
                          trial_end_date="無料期間終了日", cancel_url="解約url", memo="メモ")
     @app_commands.describe(
-        amount="1回あたりの税込金額", next_billing_date="2027-01-12 / 1/12 / 12日",
+        amount="1回あたりの税込金額（720 / $22 / 22USD / 22ドル）", next_billing_date="2027-01-12 / 1/12 / 12日",
         category="省略でその他", payment="登録済みの支払方法",
         trial_end_date="2027-01-12 / 1/12 / 12日", cancel_url="解約・管理ページのURL")
     @app_commands.choices(interval_months=cycle_choices)
     @app_commands.autocomplete(category=category_ac, payment=payment_ac)
     async def sub_add(interaction: discord.Interaction,
                       name: app_commands.Range[str, 1, 100],
-                      amount: app_commands.Range[int, 0, 100_000_000],
+                      amount: str,
                       next_billing_date: str,
                       interval_months: app_commands.Choice[int],
                       category: str | None = None, payment: str | None = None,
                       trial_end_date: str | None = None, cancel_url: str | None = None,
                       memo: str | None = None):
+        await interaction.response.defer(thinking=True)
         today = bot.today()
         next_date = parse_future_date(next_billing_date, today)
         trial_date = parse_future_date(trial_end_date, today) if trial_end_date else None
@@ -1028,20 +1042,30 @@ def register_commands(bot: KakeiboBot) -> None:
             errors.append(f"支払方法「{payment}」は未登録です。`/payment add` で追加してください。")
         if not valid_sub_url(cancel_url):
             errors.append("解約URLは http:// または https:// で始めてください。")
+        resolved = None
+        try:
+            resolved = await resolve_amount_input(amount)
+        except (ValueError, ExchangeRateError) as e:
+            errors.append(str(e))
         if errors:
-            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            await interaction.followup.send("\n".join(errors), ephemeral=True)
             return
+        assert resolved is not None
         sub_id = db.create_subscription({
-            "name": name, "amount": amount, "interval_months": interval_months.value,
+            "name": name, "amount": resolved.yen, "interval_months": interval_months.value,
             "next_billing_date": next_date, "category_id": cid, "payment_method_id": pid,
-            "trial_end_date": trial_date, "cancel_url": cancel_url, "memo": memo,
+            "trial_end_date": trial_date, "cancel_url": cancel_url,
+            "memo": merge_conversion_memo(memo, resolved.note),
         })
         r = db.subscription(sub_id)
-        note = ""
+        notes = []
+        if resolved.note:
+            notes.append(resolved.note)
         if next_date <= today:
-            note = "\n請求日を過ぎているため、次の定期処理で確認画面を出します。"
-        await interaction.response.send_message(
-            f"✅ サブスクを登録しました。{note}", embed=sub_embed(r, today))
+            notes.append("請求日を過ぎているため、次の定期処理で確認画面を出します。")
+        await interaction.followup.send(
+            "✅ サブスクを登録しました。" + ("\n" + "\n".join(notes) if notes else ""),
+            embed=sub_embed(r, today))
 
     @sub_group.command(name="list", description="サブスク一覧と固定費の合計")
     @app_commands.rename(include_cancelled="解約済みも表示")
@@ -1102,6 +1126,7 @@ def register_commands(bot: KakeiboBot) -> None:
                          category="カテゴリ", payment="支払方法",
                          trial_end_date="無料期間終了日", cancel_url="解約url", memo="メモ")
     @app_commands.describe(
+        amount="720 / $22 / 22USD / 22ドル",
         next_billing_date="2027-02-15 / 2/15 / 15日",
         payment="消すときは「なし」", trial_end_date="消すときは「なし」",
         cancel_url="消すときは「なし」", memo="消すときは「なし」")
@@ -1109,7 +1134,7 @@ def register_commands(bot: KakeiboBot) -> None:
     @app_commands.autocomplete(subscription_id=sub_ac, category=category_ac, payment=payment_ac)
     async def sub_edit(interaction: discord.Interaction, subscription_id: int,
                        name: str | None = None,
-                       amount: int | None = None,
+                       amount: str | None = None,
                        next_billing_date: str | None = None,
                        interval_months: app_commands.Choice[int] | None = None,
                        category: str | None = None, payment: str | None = None,
@@ -1123,6 +1148,7 @@ def register_commands(bot: KakeiboBot) -> None:
                                    payment, trial_end_date, cancel_url, memo)):
             await interaction.response.send_message("変更する項目を1つ以上指定してください。", ephemeral=True)
             return
+        await interaction.response.defer(thinking=True)
         today = bot.today()
         fields: dict = {}
         errors = []
@@ -1131,11 +1157,14 @@ def register_commands(bot: KakeiboBot) -> None:
                 errors.append("名前は1〜100文字で入力してください。")
             else:
                 fields["name"] = name.strip()
+        conversion_note = None
         if amount is not None:
-            if not 0 <= amount <= 100_000_000:
-                errors.append("金額は0〜100,000,000円で入力してください。")
-            else:
-                fields["amount"] = amount
+            try:
+                resolved = await resolve_amount_input(amount)
+                fields["amount"] = resolved.yen
+                conversion_note = resolved.note
+            except (ValueError, ExchangeRateError) as e:
+                errors.append(str(e))
         if interval_months is not None:
             fields["interval_months"] = interval_months.value
         if next_billing_date is not None:
@@ -1178,12 +1207,17 @@ def register_commands(bot: KakeiboBot) -> None:
                 fields["cancel_url"] = cancel_url.strip()
         if memo is not None:
             fields["memo"] = None if memo.strip() in ("なし", "-", "未設定") else memo.strip()
+        if conversion_note:
+            base_memo = fields.get("memo", r["memo"])
+            fields["memo"] = merge_conversion_memo(base_memo, conversion_note)
         if errors:
-            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            await interaction.followup.send("\n".join(errors), ephemeral=True)
             return
         db.update_subscription(subscription_id, **fields)
         updated = db.subscription(subscription_id)
         notes = []
+        if conversion_note:
+            notes.append(conversion_note)
         if next_billing_date is not None:
             notes.append("次回請求日を変更しました。以後の請求もこの日を基準にします。")
             if updated["status"] == "active" and date.fromisoformat(updated["next_billing_date"]) <= today:
@@ -1192,7 +1226,7 @@ def register_commands(bot: KakeiboBot) -> None:
                 notes.append(f"現在は{sub_status_label[updated['status']]}のため、再開するまで請求確認は出しません。")
         if any(c["status"] == "pending" for c in db.subscription_charges(subscription_id, 20)):
             notes.append("既に出ている確認待ちの請求は変更されません。")
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "✅ 変更しました。" + ("\n" + "\n".join(notes) if notes else ""),
             embed=sub_embed(updated, today))
 

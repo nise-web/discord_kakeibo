@@ -82,6 +82,35 @@ def entry_embed(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None
         summary += f"\nうちポイント利用 ¥{e['points_used']:,}"
     em.add_field(name="合計（税込）", value=summary, inline=False)
 
+    if not confirmed and e["source"] != "subscription":
+        duplicates = db.duplicate_candidates(entry_id, limit=3)
+        if duplicates:
+            lines = []
+            for dup in duplicates:
+                r = dup["entry"]
+                status = "登録済み" if r["status"] == "confirmed" else "未確定"
+                link = ""
+                guild_id = getattr(bot.cfg, "guild_id", None)
+                if guild_id and r["channel_id"] and r["message_id"]:
+                    link = (
+                        f" [確認画面](https://discord.com/channels/"
+                        f"{guild_id}/{r['channel_id']}/{r['message_id']})"
+                    )
+                lines.append(
+                    f"・#{r['id']} {r['date']} {r['store'] or '（店名なし）'} "
+                    f"¥{r['total']:,}（{status}）{link}\n"
+                    f"　{'・'.join(dup['reasons'])}"
+                )
+            em.add_field(
+                name="⚠️ 重複の可能性",
+                value=_trim(
+                    "過去の登録と一致するものがあります。同じレシートなら破棄してください。\n"
+                    + "\n".join(lines),
+                    1024,
+                ),
+                inline=False,
+            )
+
     warns = list(notes or [])
     for w in check_totals(e["total"], items):
         if not any("合いません" in x for x in warns):
@@ -119,6 +148,15 @@ async def refresh_message(bot: "KakeiboBot", entry_id: int, notes: list[str] | N
 def entry_view(entry_id: int) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
     v.add_item(ConfirmButton(entry_id))
+    v.add_item(EditBasicButton(entry_id))
+    v.add_item(EditItemsButton(entry_id))
+    v.add_item(DiscardButton(entry_id))
+    return v
+
+
+def duplicate_entry_view(entry_id: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(ConfirmDuplicateButton(entry_id))
     v.add_item(EditBasicButton(entry_id))
     v.add_item(EditItemsButton(entry_id))
     v.add_item(DiscardButton(entry_id))
@@ -196,6 +234,22 @@ class _EntryButton:
         return await _owner_ok(interaction)
 
 
+async def _confirm_entry(interaction: discord.Interaction, entry_id: int) -> None:
+    bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+    if not await _load_pending(interaction, entry_id):
+        return
+    if not bot.db.items(entry_id):
+        await _send(interaction, "品目が1つもありません。")
+        return
+    from .db import now_iso
+    bot.db.update_entry(entry_id, status="confirmed", confirmed_at=now_iso())
+    await _edit(interaction, embed=entry_embed(bot, entry_id), view=None)
+    try:
+        await bot.after_confirm(entry_id)
+    except Exception:
+        log.exception("予算チェックの通知に失敗 #%s", entry_id)
+
+
 class ConfirmButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:confirm:(?P<id>\d+)"):
     action, label, style, emoji = "confirm", "登録", discord.ButtonStyle.success, "✅"
 
@@ -203,16 +257,28 @@ class ConfirmButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], tem
         bot: KakeiboBot = interaction.client  # type: ignore[assignment]
         if not await _load_pending(interaction, self.entry_id):
             return
-        if not bot.db.items(self.entry_id):
-            await _send(interaction, "品目が1つもありません。")
+        if bot.db.duplicate_candidates(self.entry_id, limit=1):
+            await _edit(
+                interaction,
+                embed=entry_embed(
+                    bot,
+                    self.entry_id,
+                    ["重複候補があります。別物の買い物なら「重複ではないので登録」を押してください。"],
+                ),
+                view=duplicate_entry_view(self.entry_id),
+            )
             return
-        from .db import now_iso
-        bot.db.update_entry(self.entry_id, status="confirmed", confirmed_at=now_iso())
-        await _edit(interaction, embed=entry_embed(bot, self.entry_id), view=None)
-        try:
-            await bot.after_confirm(self.entry_id)
-        except Exception:
-            log.exception("予算チェックの通知に失敗 #%s", self.entry_id)
+        await _confirm_entry(interaction, self.entry_id)
+
+
+class ConfirmDuplicateButton(
+        _EntryButton, discord.ui.DynamicItem[discord.ui.Button],
+        template=r"kb:confirmdup:(?P<id>\d+)"):
+    action, label, style, emoji = (
+        "confirmdup", "重複ではないので登録", discord.ButtonStyle.success, "✅")
+
+    async def callback(self, interaction: discord.Interaction):
+        await _confirm_entry(interaction, self.entry_id)
 
 
 class EditBasicButton(_EntryButton, discord.ui.DynamicItem[discord.ui.Button], template=r"kb:basic:(?P<id>\d+)"):
@@ -439,8 +505,9 @@ class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修�
             log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", self.charge_id)
 
 
-DYNAMIC_ITEMS = (ConfirmButton, EditBasicButton, EditItemsButton, DiscardButton,
-                 SubConfirmButton, SubEditConfirmButton, SubSkipButton, SubCancelButton)
+DYNAMIC_ITEMS = (ConfirmButton, ConfirmDuplicateButton, EditBasicButton, EditItemsButton,
+                 DiscardButton, SubConfirmButton, SubEditConfirmButton, SubSkipButton,
+                 SubCancelButton)
 
 
 # ---- 基本情報の Modal ----

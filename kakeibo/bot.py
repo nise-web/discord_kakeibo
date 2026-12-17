@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -33,6 +34,14 @@ MEDIA_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
              "image/gif": ".gif", "application/pdf": ".pdf"}
 # 書き込み途中で残った .tmp_* をこの時間が経ったら消す
 STALE_TMP_SECONDS = 24 * 60 * 60
+
+
+class DuplicateReceiptError(Exception):
+    """同じ画像ファイルが既に登録されている。"""
+
+    def __init__(self, entry_id: int):
+        super().__init__(f"同じ画像が既に #{entry_id} として登録されています。")
+        self.entry_id = entry_id
 
 
 class KakeiboBot(commands.Bot):
@@ -92,6 +101,23 @@ class KakeiboBot(commands.Bot):
                 pass
         self.db.delete_entry(entry_id)
 
+    def duplicate_receipt_message(self, entry_id: int):
+        e = self.db.entry(entry_id)
+        status = "登録済み" if e and e["status"] == "confirmed" else "未確定"
+        content = (
+            f"⚠️ 同じ画像が既に #{entry_id}（{status}）としてあります。"
+            "二重読み込みを避けるため、新しい登録は作りませんでした。"
+        )
+        if e and e["status"] == "pending":
+            content += "\n内容を確認して、必要ならこの画面から登録・修正・破棄してください。"
+        else:
+            content += "\n読み直したい場合は、先に既存の登録を削除してください。"
+        embed = entry_embed(
+            self, entry_id,
+            ["同じ画像ファイルの再投稿です。既存の登録を表示しています。"])
+        view = entry_view(entry_id) if e and e["status"] == "pending" else None
+        return content, embed, view
+
     async def setup_hook(self) -> None:
         self.add_dynamic_items(*DYNAMIC_ITEMS)
         register_commands(self)
@@ -116,6 +142,10 @@ class KakeiboBot(commands.Bot):
         media = guess_media_type(filename, content_type)
         if not media:
             raise AIError("対応していない形式です（JPEG / PNG / WebP / GIF / PDF）。")
+        image_hash = hashlib.sha256(data).hexdigest()
+        existing = self.db.entry_by_image_hash(image_hash)
+        if existing:
+            raise DuplicateReceiptError(existing["id"])
         today = self.today()
         # 画像の保存・縮小はPiだと重いので別スレッドで（その間もボタンに応答できるように）
         path = await asyncio.to_thread(save_original, self.cfg.image_dir, data, filename, today)
@@ -136,10 +166,13 @@ class KakeiboBot(commands.Bot):
         norm = normalize(raw, today, cats)
         pid = self.db.payment_method_id(norm.entry["payment_hint"]) or \
             self.db.find_payment_method(norm.entry["payment_text"])
-        entry = {**norm.entry, "payment_method_id": pid, "image_path": str(path), "ai_raw": raw_text}
+        entry = {**norm.entry, "payment_method_id": pid, "image_path": str(path),
+                 "image_hash": image_hash, "ai_raw": raw_text}
         items = [{**it, "category_id": self.db.category_id(it["category"])} for it in norm.items]
         entry_id = self.db.create_entry(entry, items, norm.discounts)
         notes = list(norm.warnings)
+        if self.db.duplicate_candidates(entry_id, limit=1):
+            notes.append("過去の登録と一致する重複候補があります。登録前に確認してください。")
         if raw.get("notes"):
             notes.append(f"AIのメモ: {raw['notes']}")
         return entry_id, notes
@@ -180,6 +213,14 @@ class KakeiboBot(commands.Bot):
                     await self._add_pause_reaction(message)
                     continue
                 entry_id, notes = await self.read_receipt(data, att.filename, att.content_type)
+            except DuplicateReceiptError as e:
+                content, embed, view = self.duplicate_receipt_message(e.entry_id)
+                sent = await message.reply(content=content, embed=embed, view=view)
+                existing = self.db.entry(e.entry_id)
+                if existing and existing["status"] == "pending":
+                    self.db.update_entry(
+                        e.entry_id, channel_id=sent.channel.id, message_id=sent.id)
+                continue
             except AIError as e:
                 # 回数制限・レート制限・一時的な障害なら、画像をキューに保存して後で自動で読み込む
                 text = None
@@ -369,6 +410,19 @@ class KakeiboBot(commands.Bot):
                 if len(data) > MAX_UPLOAD:
                     raise AIError("ファイルが大きすぎます（20MBまで）。")
                 entry_id, notes = await self.read_receipt(data, path.name, None)
+            except DuplicateReceiptError as e:
+                content, embed, view = self.duplicate_receipt_message(e.entry_id)
+                sent = await channel.send(
+                    content=f"📥 キューから取り込みました（{path.name}）\n{content}",
+                    embed=embed, view=view)
+                existing = self.db.entry(e.entry_id)
+                if existing and existing["status"] == "pending":
+                    self.db.update_entry(
+                        e.entry_id, channel_id=sent.channel.id, message_id=sent.id)
+                self._move_queue_file(path, "done")
+                log.info("キューの重複画像を既存登録へ寄せました: %s -> entry #%s",
+                         path.name, e.entry_id)
+                continue
             except QuotaError:
                 self._quota_blocked_until = self._next_quota_reset()
                 log.warning("Gemini 回数制限のためキュー処理を %s まで停止", self._quota_blocked_until)
@@ -581,7 +635,8 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
             "・`/receipt 画像` でファイルを指定して読み取る\n"
             "・`/add 金額:1200 内容:ランチ` で手入力（カテゴリ・支払方法・日付は省略可）\n"
             "金額は `$22` / `22USD` / `22ドル` と入れると、最新為替で円換算します。\n"
-            "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。"
+            "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。\n"
+            "同じ画像の再投稿は既存登録を表示して読み直しません。日付・店名・合計・品目が過去登録と一致する場合は、重複候補として再確認します。"
         ),
         inline=False,
     )
@@ -746,6 +801,14 @@ def register_commands(bot: KakeiboBot) -> None:
             return
         try:
             entry_id, notes = await bot.read_receipt(data, file.filename, file.content_type)
+        except DuplicateReceiptError as e:
+            content, embed, view = bot.duplicate_receipt_message(e.entry_id)
+            msg = await interaction.followup.send(
+                content=content, embed=embed, view=view, wait=True)
+            existing = db.entry(e.entry_id)
+            if existing and existing["status"] == "pending":
+                db.update_entry(e.entry_id, channel_id=msg.channel.id, message_id=msg.id)
+            return
         except AIError as e:
             try:
                 text = await bot._defer_to_queue(data, file.filename, file.content_type, e)

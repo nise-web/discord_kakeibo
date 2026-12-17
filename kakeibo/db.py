@@ -1,8 +1,13 @@
 """SQLite のスキーマと基本操作。"""
 from __future__ import annotations
 
+import hashlib
+import re
 import sqlite3
-from datetime import date, datetime
+import unicodedata
+from collections import Counter
+from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -33,6 +38,7 @@ CREATE TABLE IF NOT EXISTS entries (
     payment_method_id INTEGER REFERENCES payment_methods(id),
     points_used INTEGER NOT NULL DEFAULT 0,
     image_path TEXT,
+    image_hash TEXT,
     ai_raw TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed')),
     created_at TEXT NOT NULL,
@@ -126,14 +132,16 @@ def now_iso() -> str:
 
 class DB:
     def __init__(self, path: Path | str):
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = Path(path) if str(path) != ":memory:" else None
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
         self._migrate_entries_source()
+        self._migrate_image_hash()
         self.conn.executescript(SUBSCRIPTION_SCHEMA)
         self._seed()
 
@@ -194,6 +202,35 @@ class DB:
             raise
         finally:
             self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate_image_hash(self) -> None:
+        """entries.image_hash を追加し、保存済み元画像から既存分を埋める。"""
+        cols = {r["name"] for r in self.q("PRAGMA table_info(entries)")}
+        if "image_hash" not in cols:
+            self.conn.execute("ALTER TABLE entries ADD COLUMN image_hash TEXT")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entries_image_hash ON entries(image_hash)")
+        rows = self.q(
+            "SELECT id, image_path FROM entries "
+            "WHERE image_hash IS NULL AND image_path IS NOT NULL AND image_path != ''")
+        updates = []
+        for r in rows:
+            path = Path(r["image_path"])
+            if not path.exists() and self.path is not None and "images" in path.parts:
+                # データ置き場を移した古い登録は、DB隣の images/ 配下を探し直す。
+                rel = Path(*path.parts[path.parts.index("images") + 1:])
+                candidate = self.path.parent / "images" / rel
+                if candidate.exists():
+                    path = candidate
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            updates.append((digest, str(path), r["id"]))
+        if updates:
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE entries SET image_hash=?, image_path=? WHERE id=?", updates)
 
     def _seed(self) -> None:
         with self.conn:
@@ -333,11 +370,12 @@ class DB:
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO entries(date, store, total, source, payment_method_id, points_used, "
-                "image_path, ai_raw, status, created_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?)",
+                "image_path, image_hash, ai_raw, status, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?)",
                 (
                     entry["date"], entry.get("store") or "", int(entry["total"]), entry["source"],
                     entry.get("payment_method_id"), int(entry.get("points_used") or 0),
-                    entry.get("image_path"), entry.get("ai_raw"), now_iso(),
+                    entry.get("image_path"), entry.get("image_hash"), entry.get("ai_raw"), now_iso(),
                 ),
             )
             entry_id = cur.lastrowid
@@ -384,7 +422,7 @@ class DB:
 
     def update_entry(self, entry_id: int, **fields: Any) -> None:
         allowed = {"date", "store", "total", "payment_method_id", "points_used", "status",
-                   "confirmed_at", "channel_id", "message_id", "image_path"}
+                   "confirmed_at", "channel_id", "message_id", "image_path", "image_hash"}
         keys = [k for k in fields if k in allowed]
         if not keys:
             return
@@ -461,6 +499,136 @@ class DB:
             "SELECT * FROM entries WHERE status='pending' AND created_at <= ? ORDER BY id",
             (older_than_iso,),
         )
+
+    def entry_by_image_hash(self, image_hash: str | None) -> sqlite3.Row | None:
+        if not image_hash:
+            return None
+        return self.q1(
+            "SELECT e.*, p.name AS payment_name FROM entries e "
+            "LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
+            "WHERE e.image_hash=? ORDER BY e.id LIMIT 1",
+            (image_hash,),
+        )
+
+    @staticmethod
+    def _normalize_for_duplicate(text: str | None) -> str:
+        s = unicodedata.normalize("NFKC", text or "").lower()
+        s = re.sub(r"(株式会社|有限会社|合同会社|\(株\)|（株）)", "", s)
+        return re.sub(r"[\s\-ー・,.、。/\\()（）\[\]【】「」『』:：;；'\"`~!！?？]+", "", s)
+
+    @classmethod
+    def _store_similar(cls, a: str | None, b: str | None) -> bool:
+        na, nb = cls._normalize_for_duplicate(a), cls._normalize_for_duplicate(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        if min(len(na), len(nb)) >= 3 and (na in nb or nb in na):
+            return True
+        return SequenceMatcher(None, na, nb).ratio() >= 0.85
+
+    def _item_signature(self, entry_id: int) -> Counter:
+        return Counter(
+            (
+                self._normalize_for_duplicate(r["name"]),
+                int(r["quantity"]),
+                int(r["list_price"]),
+                int(r["discount"]),
+                int(r["paid"]),
+                int(r["tax_rate"]),
+            )
+            for r in self.items(entry_id)
+        )
+
+    def duplicate_candidates(self, entry_id: int, limit: int = 5) -> list[dict]:
+        """同じレシートを二重に読み込んだ可能性のある過去登録を返す。
+
+        同じ画像、日付・店名・合計の一致、品目構成の一致を組み合わせて判定する。
+        日付が1日ずれている場合は、店名と品目構成まで一致したときだけ候補にする。
+        サブスク請求は対象外。
+        """
+        entry = self.entry(entry_id)
+        if not entry or entry["source"] == "subscription":
+            return []
+        try:
+            entry_date = date.fromisoformat(entry["date"])
+        except ValueError:
+            return []
+        rows = self.q(
+            "SELECT e.*, p.name AS payment_name FROM entries e "
+            "LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
+            "WHERE e.id != ? AND e.source != 'subscription' AND e.total=? "
+            "AND e.date BETWEEN ? AND ? ORDER BY e.date DESC, e.id DESC",
+            (
+                entry_id,
+                int(entry["total"]),
+                (entry_date - timedelta(days=1)).isoformat(),
+                (entry_date + timedelta(days=1)).isoformat(),
+            ),
+        )
+        # 同じ画像でも日付・合計の読み取りが変わることはないが、念のため別に拾う。
+        if entry["image_hash"]:
+            same_image = self.q(
+                "SELECT e.*, p.name AS payment_name FROM entries e "
+                "LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
+                "WHERE e.id != ? AND e.source != 'subscription' AND e.image_hash=? "
+                "ORDER BY e.id",
+                (entry_id, entry["image_hash"]),
+            )
+            seen = {r["id"] for r in rows}
+            rows.extend(r for r in same_image if r["id"] not in seen)
+
+        own_items = self._item_signature(entry_id)
+        candidates: list[dict] = []
+        for r in rows:
+            same_image = bool(entry["image_hash"] and r["image_hash"] == entry["image_hash"])
+            same_date = r["date"] == entry["date"]
+            same_total = int(r["total"]) == int(entry["total"])
+            store_similar = self._store_similar(entry["store"], r["store"])
+            other_items = self._item_signature(r["id"])
+            same_items = bool(own_items) and own_items == other_items
+
+            if not same_image:
+                if same_date and same_total:
+                    if not (store_similar or same_items):
+                        continue
+                elif same_total and store_similar and same_items:
+                    pass
+                else:
+                    continue
+
+            reasons = []
+            score = 0
+            if same_image:
+                reasons.append("同じ画像ファイル")
+                score += 100
+            if same_date:
+                reasons.append("日付一致")
+                score += 20
+            else:
+                reasons.append("日付が1日違い")
+                score += 5
+            if store_similar:
+                reasons.append("店名一致")
+                score += 25
+            if same_total:
+                reasons.append("合計一致")
+                score += 20
+            if same_items:
+                reasons.append("品目構成一致")
+                score += 35
+            if entry["points_used"] and entry["points_used"] == r["points_used"]:
+                reasons.append("ポイント利用額一致")
+                score += 5
+            if entry["payment_method_id"] and entry["payment_method_id"] == r["payment_method_id"]:
+                score += 3
+            candidates.append({"entry": r, "reasons": reasons, "score": score})
+
+        candidates.sort(
+            key=lambda c: (c["score"], c["entry"]["date"], c["entry"]["id"]),
+            reverse=True,
+        )
+        return candidates[:limit]
 
     # ---- subscriptions ----
     @staticmethod

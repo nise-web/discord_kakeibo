@@ -44,6 +44,11 @@ class DuplicateReceiptError(Exception):
         self.entry_id = entry_id
 
 
+def webhook_view(view: discord.ui.View | None):
+    """Webhook.send は view=None を受け付けないため、未指定を表す MISSING に変える。"""
+    return view if view is not None else discord.utils.MISSING
+
+
 class KakeiboBot(commands.Bot):
     def __init__(self, cfg: Config):
         intents = discord.Intents.default()
@@ -63,6 +68,7 @@ class KakeiboBot(commands.Bot):
         self._quota_blocked_until: datetime | None = None
         self._queue_paused_until: datetime | None = None
         self._queue_lock = asyncio.Lock()
+        self._reading_image_hashes: dict[str, asyncio.Event] = {}
 
     # ---- 共通 ----
     def now(self) -> datetime:
@@ -109,7 +115,9 @@ class KakeiboBot(commands.Bot):
             "二重読み込みを避けるため、新しい登録は作りませんでした。"
         )
         if e and e["status"] == "pending":
-            content += "\n内容を確認して、必要ならこの画面から登録・修正・破棄してください。"
+            content += (
+                f"\n下のボタンは既存の #{entry_id} に対する操作です。"
+                "「破棄」を押すと既存の登録と画像が消えます。")
         else:
             content += "\n読み直したい場合は、先に既存の登録を削除してください。"
         embed = entry_embed(
@@ -117,6 +125,10 @@ class KakeiboBot(commands.Bot):
             ["同じ画像ファイルの再投稿です。既存の登録を表示しています。"])
         view = entry_view(entry_id) if e and e["status"] == "pending" else None
         return content, embed, view
+
+    def existing_duplicate_entry_id(self, data: bytes) -> int | None:
+        existing = self.db.entry_by_image_hash(hashlib.sha256(data).hexdigest())
+        return existing["id"] if existing else None
 
     async def setup_hook(self) -> None:
         self.add_dynamic_items(*DYNAMIC_ITEMS)
@@ -138,14 +150,34 @@ class KakeiboBot(commands.Bot):
 
     # ---- レシートの読み取り ----
     async def read_receipt(self, data: bytes, filename: str, content_type: str | None):
-        """読み取り→計算→未確定で保存。(entry_id, 注意書き) を返す。"""
+        """読み取り→計算→未確定で保存。(entry_id, 注意書き) を返す。
+
+        同じ画像が同時に投稿された場合は先行処理の完了を待ち、AIを二重に呼ばない。
+        """
         media = guess_media_type(filename, content_type)
         if not media:
             raise AIError("対応していない形式です（JPEG / PNG / WebP / GIF / PDF）。")
         image_hash = hashlib.sha256(data).hexdigest()
-        existing = self.db.entry_by_image_hash(image_hash)
-        if existing:
-            raise DuplicateReceiptError(existing["id"])
+        if not hasattr(self, "_reading_image_hashes"):
+            self._reading_image_hashes = {}
+        while True:
+            existing = self.db.entry_by_image_hash(image_hash)
+            if existing:
+                raise DuplicateReceiptError(existing["id"])
+            running = self._reading_image_hashes.get(image_hash)
+            if running is None:
+                break
+            await running.wait()
+        done = asyncio.Event()
+        self._reading_image_hashes[image_hash] = done
+        try:
+            return await self._read_receipt_once(data, filename, media, image_hash)
+        finally:
+            self._reading_image_hashes.pop(image_hash, None)
+            done.set()
+
+    async def _read_receipt_once(self, data: bytes, filename: str, media: str,
+                                 image_hash: str):
         today = self.today()
         # 画像の保存・縮小はPiだと重いので別スレッドで（その間もボタンに応答できるように）
         path = await asyncio.to_thread(save_original, self.cfg.image_dir, data, filename, today)
@@ -169,10 +201,12 @@ class KakeiboBot(commands.Bot):
         entry = {**norm.entry, "payment_method_id": pid, "image_path": str(path),
                  "image_hash": image_hash, "ai_raw": raw_text}
         items = [{**it, "category_id": self.db.category_id(it["category"])} for it in norm.items]
+        existing = self.db.entry_by_image_hash(image_hash)
+        if existing:
+            path.unlink(missing_ok=True)
+            raise DuplicateReceiptError(existing["id"])
         entry_id = self.db.create_entry(entry, items, norm.discounts)
         notes = list(norm.warnings)
-        if self.db.duplicate_candidates(entry_id, limit=1):
-            notes.append("過去の登録と一致する重複候補があります。登録前に確認してください。")
         if raw.get("notes"):
             notes.append(f"AIのメモ: {raw['notes']}")
         return entry_id, notes
@@ -203,6 +237,9 @@ class KakeiboBot(commands.Bot):
                 if att.size > MAX_UPLOAD:
                     raise AIError("ファイルが大きすぎます（20MBまで）。")
                 data = await att.read()
+                duplicate_id = self.existing_duplicate_entry_id(data)
+                if duplicate_id is not None:
+                    raise DuplicateReceiptError(duplicate_id)
                 until = self._quota_until()
                 if until is not None:
                     # 無料枠の制限中はAPIを叩かず、最初からキューに入れる
@@ -636,7 +673,7 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
             "・`/add 金額:1200 内容:ランチ` で手入力（カテゴリ・支払方法・日付は省略可）\n"
             "金額は `$22` / `22USD` / `22ドル` と入れると、最新為替で円換算します。\n"
             "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。\n"
-            "同じ画像の再投稿は既存登録を表示して読み直しません。日付・店名・合計・品目が過去登録と一致する場合は、重複候補として再確認します。"
+            "同じ画像の再投稿は既存登録を表示して読み直しません。日付と合計が一致し、店名か品目構成も一致する過去登録がある場合は、重複候補として表示し、「登録」を押したときに再確認します。別物なら「重複ではないので登録」で確定できます。"
         ),
         inline=False,
     )
@@ -792,19 +829,22 @@ def register_commands(bot: KakeiboBot) -> None:
             return
         await interaction.response.defer(thinking=True)
         data = await file.read()
-        until = bot._quota_until()
-        if until is not None:
-            await bot._enqueue_image(data, file.filename, file.content_type)
-            await interaction.followup.send(
-                f"⏸ 無料枠の回数制限中です。この画像はキューに保存しました。"
-                f"{until:%m/%d %H:%M} 以降に自動で読み込みます。")
-            return
         try:
+            duplicate_id = bot.existing_duplicate_entry_id(data)
+            if duplicate_id is not None:
+                raise DuplicateReceiptError(duplicate_id)
+            until = bot._quota_until()
+            if until is not None:
+                await bot._enqueue_image(data, file.filename, file.content_type)
+                await interaction.followup.send(
+                    f"⏸ 無料枠の回数制限中です。この画像はキューに保存しました。"
+                    f"{until:%m/%d %H:%M} 以降に自動で読み込みます。")
+                return
             entry_id, notes = await bot.read_receipt(data, file.filename, file.content_type)
         except DuplicateReceiptError as e:
             content, embed, view = bot.duplicate_receipt_message(e.entry_id)
             msg = await interaction.followup.send(
-                content=content, embed=embed, view=view, wait=True)
+                content=content, embed=embed, view=webhook_view(view), wait=True)
             existing = db.entry(e.entry_id)
             if existing and existing["status"] == "pending":
                 db.update_entry(e.entry_id, channel_id=msg.channel.id, message_id=msg.id)

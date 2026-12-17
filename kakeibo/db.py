@@ -218,7 +218,8 @@ class DB:
             path = Path(r["image_path"])
             if not path.exists() and self.path is not None and "images" in path.parts:
                 # データ置き場を移した古い登録は、DB隣の images/ 配下を探し直す。
-                rel = Path(*path.parts[path.parts.index("images") + 1:])
+                images_at = len(path.parts) - 1 - path.parts[::-1].index("images")
+                rel = Path(*path.parts[images_at + 1:])
                 candidate = self.path.parent / "images" / rel
                 if candidate.exists():
                     path = candidate
@@ -544,8 +545,10 @@ class DB:
         """同じレシートを二重に読み込んだ可能性のある過去登録を返す。
 
         同じ画像、日付・店名・合計の一致、品目構成の一致を組み合わせて判定する。
-        日付が1日ずれている場合は、店名と品目構成まで一致したときだけ候補にする。
-        サブスク請求は対象外。
+        日付が1日ずれている場合は、店名と2品目以上の品目構成が一致したときだけ候補にする
+        （毎日の同じ1品購入を止めないため）。手入力同士も対象外で、レシート等との
+        突き合わせは残す。サブスク請求自体は判定しないが、領収画面を貼った場合の
+        相手候補には含める。
         """
         entry = self.entry(entry_id)
         if not entry or entry["source"] == "subscription":
@@ -557,7 +560,7 @@ class DB:
         rows = self.q(
             "SELECT e.*, p.name AS payment_name FROM entries e "
             "LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
-            "WHERE e.id != ? AND e.source != 'subscription' AND e.total=? "
+            "WHERE e.id != ? AND e.total=? "
             "AND e.date BETWEEN ? AND ? ORDER BY e.date DESC, e.id DESC",
             (
                 entry_id,
@@ -571,7 +574,7 @@ class DB:
             same_image = self.q(
                 "SELECT e.*, p.name AS payment_name FROM entries e "
                 "LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
-                "WHERE e.id != ? AND e.source != 'subscription' AND e.image_hash=? "
+                "WHERE e.id != ? AND e.image_hash=? "
                 "ORDER BY e.id",
                 (entry_id, entry["image_hash"]),
             )
@@ -588,11 +591,14 @@ class DB:
             other_items = self._item_signature(r["id"])
             same_items = bool(own_items) and own_items == other_items
 
+            if entry["source"] == "manual" and r["source"] == "manual":
+                continue
             if not same_image:
                 if same_date and same_total:
                     if not (store_similar or same_items):
                         continue
-                elif same_total and store_similar and same_items:
+                elif (same_total and store_similar and same_items
+                      and sum(own_items.values()) >= 2):
                     pass
                 else:
                     continue

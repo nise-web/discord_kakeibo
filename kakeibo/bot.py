@@ -24,8 +24,8 @@ from .imaging import PDF, guess_media_type, save_original, shrink_for_ai
 from .processing import normalize
 from .util import parse_date, parse_future_date, parse_month
 from .views import (DYNAMIC_ITEMS, CheckDismissView, DeleteConfirmView, edit_panel, entry_embed,
-                    pending_view, post_refund, reread_problem, show_view, subscription_charge_embed,
-                    subscription_charge_view, webhook_view)
+                    pending_view, post_refund, reread_problem, show_view, strip_message_view,
+                    subscription_charge_embed, subscription_charge_view, webhook_view)
 
 log = logging.getLogger("kakeibo")
 
@@ -61,7 +61,8 @@ class KakeiboBot(commands.Bot):
             self.ai = AI(cfg.model_extract, cfg.model_light, cfg.model_analysis)
         cfg.image_dir.mkdir(parents=True, exist_ok=True)
         cfg.queue_dir.mkdir(parents=True, exist_ok=True)
-        self._quota_blocked_until: datetime | None = None
+        # 回数制限の解除時刻は settings にも保存し、再起動後も引き継ぐ
+        self._quota_blocked_until: datetime | None = self.db.ai_quota_until(self.now())
         self._queue_paused_until: datetime | None = None
         self._queue_lock = asyncio.Lock()
         self._reading_image_hashes: dict[str, asyncio.Event] = {}
@@ -253,7 +254,7 @@ class KakeiboBot(commands.Bot):
             try:
                 ext = await self._extract(data, media, self.today())
             except QuotaError as ex:
-                self._quota_blocked_until = self._next_quota_reset()
+                self._set_quota_block(self._next_quota_reset())
                 raise AIError(f"⏸ 無料枠の回数制限に達しました。{self._quota_blocked_until:%m/%d %H:%M} 以降に"
                               "もう一度押してください（キューには入れていません。登録は変わっていません）。") from ex
             except RateLimitError as ex:
@@ -362,6 +363,14 @@ class KakeiboBot(commands.Bot):
             return until
         return None
 
+    def _set_quota_block(self, until: datetime | None) -> None:
+        """回数制限の解除時刻を設定する（None で解除）。settings にも保存して再起動後に引き継ぐ。"""
+        self._quota_blocked_until = until
+        try:
+            self.db.set_ai_quota_until(until)
+        except Exception:
+            log.exception("回数制限の解除時刻を保存できませんでした")
+
     def _quota_blocked(self) -> bool:
         return self._quota_until() is not None
 
@@ -420,7 +429,7 @@ class KakeiboBot(commands.Bot):
         """
         if isinstance(err, QuotaError):
             until = self._next_quota_reset()
-            self._quota_blocked_until = until
+            self._set_quota_block(until)
             text = (f"⏸ 無料枠の回数制限に達しました。この画像はキューに保存しました。"
                     f"{until:%m/%d %H:%M} 以降に自動で読み込みます。")
         elif isinstance(err, RateLimitError):
@@ -480,7 +489,7 @@ class KakeiboBot(commands.Bot):
         if self._quota_blocked_until is not None:
             if self._quota_blocked():
                 return
-            self._quota_blocked_until = None
+            self._set_quota_block(None)
         if self._queue_paused_until is not None:
             if self.now() < self._queue_paused_until:
                 return
@@ -522,7 +531,7 @@ class KakeiboBot(commands.Bot):
                          path.name, e.entry_id)
                 continue
             except QuotaError:
-                self._quota_blocked_until = self._next_quota_reset()
+                self._set_quota_block(self._next_quota_reset())
                 log.warning("Gemini 回数制限のためキュー処理を %s まで停止", self._quota_blocked_until)
                 await channel.send(
                     f"⏸ 無料枠の回数制限に達したため、キューの残りは "
@@ -688,7 +697,7 @@ class KakeiboBot(commands.Bot):
                 sent = await ch.send(
                     content="🔁 サブスクの請求日です。実際に請求されたか確認してください。",
                     embed=subscription_charge_embed(self, charge_id),
-                    view=subscription_charge_view(charge_id),
+                    view=subscription_charge_view(charge_id, charge["subscription_id"], charge["entry_id"]),
                 )
             except discord.HTTPException:
                 log.exception("サブスク請求確認の送信に失敗 #%s", charge_id)
@@ -1707,8 +1716,15 @@ def register_commands(bot: KakeiboBot) -> None:
                 "契約と請求履歴、未処理の確認待ちは消えます。よければ `確認:true` を付けて実行してください。",
                 ephemeral=True)
             return
+        # 削除後は確認待ちの投稿先が分からなくなるので、先に取っておく
+        messages = [(m["channel_id"], m["message_id"]) for m in db.pending_charge_messages(subscription_id)]
         db.delete_subscription(subscription_id)
         await interaction.response.send_message(f"🗑️ #{subscription_id}「{r['name']}」を削除しました。")
+        # 残った確認待ちのボタンを外す（失敗しても削除は成功扱い。ログのみ）
+        for channel_id, message_id in messages:
+            await strip_message_view(
+                bot, channel_id, message_id,
+                f"🗑️ サブスク #{subscription_id}「{r['name']}」は削除されました（この確認待ちも削除済み）。")
 
     tree.add_command(sub_group)
 

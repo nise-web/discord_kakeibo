@@ -10,6 +10,29 @@ def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s or "").strip()
 
 
+TEXT_INPUT_MAX = 4000  # Discord の TextInput の max_length の上限
+
+
+def text_input_fit(current: str | None, base_max: int) -> tuple[str, int]:
+    """Modal の TextInput に入れる (default, max_length)。
+
+    max_length より長い既存値を default に入れると Modal 自体が開けないので、
+    既存値が base_max を超えるときは max_length をその長さまで広げる（Discord の上限 4000 まで）。
+    4000字を超える異常な値だけは切り詰める（keep_if_untouched で元の値を守る）。
+    """
+    text = current or ""
+    max_length = min(TEXT_INPUT_MAX, max(base_max, len(text)))
+    return text[:max_length], max_length
+
+
+def keep_if_untouched(submitted: str, shown_default: str, original: str | None) -> str:
+    """切り詰めた default をそのまま送り返されたら、元の値に戻す（意図しない短縮を防ぐ）。"""
+    original = original or ""
+    if shown_default != original and submitted == shown_default:
+        return original
+    return submitted
+
+
 def parse_yen(s: str | None) -> int | None:
     s = _norm(s or "").replace(",", "").replace("¥", "").replace("円", "").replace(" ", "")
     if not re.fullmatch(r"-?\d+", s):

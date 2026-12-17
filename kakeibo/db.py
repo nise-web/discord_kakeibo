@@ -12,6 +12,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import subscriptions as subs
 from .processing import allocate
 
 INITIAL_CATEGORIES = [
@@ -133,7 +134,7 @@ AUDIT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS entry_audit (
     id INTEGER PRIMARY KEY,
     entry_id INTEGER NOT NULL,          -- 削除後も残すため外部キーにしない
-    action TEXT NOT NULL,               -- edit / reread / delete / refund_create
+    action TEXT NOT NULL,               -- edit / reread / delete / refund_create / refund_edit / refund_delete
     before_json TEXT,
     after_json TEXT,
     note TEXT,
@@ -653,7 +654,12 @@ class DB:
                 raise RefundError(
                     f"#{entry_id} には返金（{ids}）が付いているため削除できません。先に返金を削除してください。")
             if e["status"] == "confirmed":
-                self._audit(entry_id, "delete", self.snapshot_entry(entry_id), None, note)
+                snap = self.snapshot_entry(entry_id)
+                self._audit(entry_id, "delete", snap, None, note)
+                if e["kind"] == "refund" and e["refund_of"]:
+                    # 元の支出の /history にも残す（登録時の refund_create と対にする）
+                    self._audit(e["refund_of"], "refund_delete", snap, None,
+                                f"返金 #{entry_id} ¥{-int(e['total']):,} を削除")
             # サブスクの確認待ちを手で消した場合は、その回の請求なしとして閉じる。
             # 確定済みの請求履歴は、支出だけ消えても履歴として残す。
             self.conn.execute(
@@ -732,18 +738,22 @@ class DB:
             for r in self.items(entry_id)
         )
 
-    def duplicate_candidates(self, entry_id: int, limit: int = 5) -> list[dict]:
+    def duplicate_candidates(self, entry_id: int, limit: int = 5,
+                             allow_subscription: bool = False) -> list[dict]:
         """同じレシートを二重に読み込んだ可能性のある過去登録を返す。
 
         同じ画像、日付・店名・合計の一致、品目構成の一致を組み合わせて判定する。
         日付が1日ずれている場合は、店名と2品目以上の品目構成が一致したときだけ候補にする
         （毎日の同じ1品購入を止めないため）。手入力同士も対象外で、レシート等との
         突き合わせは残す。サブスク請求自体は判定しないが、領収画面を貼った場合の
-        相手候補には含める。
+        相手候補には含める。allow_subscription=True のときはサブスク請求自体も判定し
+        （請求の確定前チェック用）、相手からサブスク同士は除く。
         """
         entry = self.entry(entry_id)
         # 返金は重複判定の対象にも相手にもしない
-        if not entry or entry["source"] == "subscription" or entry["kind"] == "refund":
+        if not entry or entry["kind"] == "refund":
+            return []
+        if entry["source"] == "subscription" and not allow_subscription:
             return []
         try:
             entry_date = date.fromisoformat(entry["date"])
@@ -786,6 +796,8 @@ class DB:
             same_items = bool(own_items) and own_items == other_items
 
             if entry["source"] == "manual" and r["source"] == "manual":
+                continue
+            if entry["source"] == "subscription" and r["source"] == "subscription":
                 continue
             if not same_image:
                 if same_date and same_total:
@@ -924,6 +936,88 @@ class DB:
             (charge_id,),
         )
 
+    def pending_charge_messages(self, subscription_id: int) -> list[sqlite3.Row]:
+        """未処理の確認待ちの投稿先（削除時にボタンを外すため、削除前に取る）。"""
+        return self.q(
+            "SELECT id, channel_id, message_id FROM subscription_charges "
+            "WHERE subscription_id=? AND status='pending' "
+            "AND channel_id IS NOT NULL AND message_id IS NOT NULL ORDER BY id",
+            (subscription_id,),
+        )
+
+    def subscription_charge_checked(self, charge_id: int, subscription_id: int | None = None,
+                                    entry_id: int | None = None) -> sqlite3.Row | None:
+        """ボタンに埋めたIDと照合して請求を返す。合わなければ None（削除後のID再利用対策）。
+
+        請求IDも契約IDも AUTOINCREMENT ではないため、削除→再登録で同じIDが使われうる。
+        entry ID は再利用しないので、請求に entry が付いている間はそれも照合する。
+        subscription_id / entry_id が None（旧形式のボタン）なら照合しない。
+        """
+        charge = self.subscription_charge(charge_id)
+        if charge is None:
+            return None
+        if subscription_id is not None and charge["subscription_id"] != subscription_id:
+            return None
+        if entry_id is not None and charge["entry_id"] is not None and charge["entry_id"] != entry_id:
+            return None
+        return charge
+
+    @staticmethod
+    def charge_date_range(charge: sqlite3.Row | dict) -> tuple[date, date]:
+        """「金額を修正して登録」で受け付ける請求日の範囲（両端含む）。
+
+        予定日の7日前（週末・祝日の前倒し）から、次回予定日の前日まで。
+        次回予定日以降にすると、その日の確認待ちが作られなくなる（同じ請求日は1回だけ）。
+        """
+        scheduled = date.fromisoformat(charge["billing_date"])
+        following = subs.next_billing_date(
+            scheduled, int(charge["interval_months"]), int(charge["anchor_day"]))
+        return scheduled - timedelta(days=7), following - timedelta(days=1)
+
+    @classmethod
+    def check_charge_date(cls, charge: sqlite3.Row | dict, billing_date: date | str) -> None:
+        """請求日が charge_date_range の範囲外なら ValueError（理由は日本語）。"""
+        try:
+            d = date.fromisoformat(cls._date_text(billing_date) or "")
+        except ValueError:
+            raise ValueError("請求日の形式が正しくありません。") from None
+        lo, hi = cls.charge_date_range(charge)
+        if not lo <= d <= hi:
+            raise ValueError(
+                f"請求日は {lo.isoformat()}〜{hi.isoformat()} の範囲で入力してください"
+                f"（予定日 {charge['billing_date']} の7日前から、次回予定日の前日まで）。")
+
+    def subscription_duplicate_candidates(self, charge_id: int, amount: int | None = None,
+                                          billing_date: date | str | None = None,
+                                          limit: int = 5) -> list[dict]:
+        """確定しようとしている請求と重複しそうな登録（レシート等）を返す。DBは変えない。
+
+        金額・請求日を変えて登録する場合は、その値で判定する。「重複ではない」と記録済みの
+        ペア（dup_ok）は除く。
+        """
+        charge = self.subscription_charge(charge_id)
+        if not charge or not charge["entry_id"]:
+            return []
+        eid = charge["entry_id"]
+        out: dict[str, list[dict]] = {}
+        try:
+            with self.conn:
+                if amount is not None:
+                    self.conn.execute("UPDATE entries SET total=? WHERE id=?", (int(amount), eid))
+                    self.conn.execute(
+                        "UPDATE items SET list_price=?, discount=0, paid=? WHERE entry_id=?",
+                        (int(amount), int(amount), eid))
+                if billing_date is not None:
+                    self.conn.execute("UPDATE entries SET date=? WHERE id=?",
+                                      (self._date_text(billing_date), eid))
+                out["v"] = self.duplicate_candidates(eid, limit=limit + 20, allow_subscription=True)
+                raise _Rollback
+        except _Rollback:
+            pass
+        cands = [c for c in out.get("v", [])
+                 if not self.was_notified("dup_ok", self.pair_key(eid, c["entry"]["id"]))]
+        return cands[:limit]
+
     def subscription_charge_by_entry(self, entry_id: int) -> sqlite3.Row | None:
         row = self.q1("SELECT id FROM subscription_charges WHERE entry_id=?", (entry_id,))
         return self.subscription_charge(row["id"]) if row else None
@@ -989,13 +1083,20 @@ class DB:
 
     def confirm_subscription_charge(self, charge_id: int, amount: int | None = None,
                                     billing_date: date | str | None = None,
-                                    apply_future_amount: bool = False) -> bool:
-        """確認待ちを確定する。二重押しでは False を返して何も変えない。"""
-        charge = self.subscription_charge(charge_id)
+                                    apply_future_amount: bool = False,
+                                    subscription_id: int | None = None,
+                                    entry_id: int | None = None) -> bool:
+        """確認待ちを確定する。二重押し・ID不一致では False を返して何も変えない。
+
+        請求日を変える場合、charge_date_range の範囲外なら ValueError（理由は日本語）。
+        """
+        charge = self.subscription_charge_checked(charge_id, subscription_id, entry_id)
         if not charge or charge["status"] != "pending" or not charge["entry_id"]:
             return False
         new_amount = int(charge["amount"] if amount is None else amount)
         new_date = self._date_text(billing_date) or charge["billing_date"]
+        if new_date != charge["billing_date"]:
+            self.check_charge_date(charge, new_date)
         now = now_iso()
         with self.conn:
             cur = self.conn.execute(
@@ -1020,9 +1121,11 @@ class DB:
                 )
         return True
 
-    def skip_subscription_charge(self, charge_id: int, cancel_subscription: bool = False) -> bool:
-        """その回は請求なしとして閉じる。未確定の支出は残さない。"""
-        charge = self.subscription_charge(charge_id)
+    def skip_subscription_charge(self, charge_id: int, cancel_subscription: bool = False,
+                                 subscription_id: int | None = None,
+                                 entry_id: int | None = None) -> bool:
+        """その回は請求なしとして閉じる。未確定の支出は残さない。ID不一致なら False。"""
+        charge = self.subscription_charge_checked(charge_id, subscription_id, entry_id)
         if not charge or charge["status"] != "pending":
             return False
         now = now_iso()
@@ -1089,6 +1192,19 @@ class DB:
             )
         return self.ai_call_count(day)
 
+    # ---- AI の回数制限中フラグ（再起動後も引き継ぐ） ----
+    AI_QUOTA_KEY = "ai_quota_blocked_until"
+
+    def ai_quota_until(self, now: datetime) -> datetime | None:
+        """保存済みの回数制限の解除時刻。過ぎていれば None。"""
+        until = _parse_iso(self.get_setting(self.AI_QUOTA_KEY))
+        if until is None or now >= until:
+            return None
+        return until
+
+    def set_ai_quota_until(self, until: datetime | None) -> None:
+        self.set_setting(self.AI_QUOTA_KEY, until.isoformat() if until is not None else None)
+
     # ---- スナップショット・監査ログ ----
     def snapshot_entry(self, entry_id: int) -> dict | None:
         """entry＋items＋discounts の写し（監査ログ・楽観ロック用）。ai_raw は大きいので含めない。"""
@@ -1110,6 +1226,23 @@ class DB:
 
     def entry_fingerprint(self, entry_id: int) -> str | None:
         return snapshot_fingerprint(self.snapshot_entry(entry_id))
+
+    def check_pending_unchanged(self, entry_id: int, fingerprint: str | None) -> sqlite3.Row:
+        """未確定用の Modal の送信時に、開いたときから変わっていないか確かめる（F5 対策）。
+
+        削除・確定済み・内容の変化（再読み取りの適用など）なら EditConflict。
+        fingerprint が None なら内容の比較はしない。
+        """
+        e = self.entry(entry_id)
+        if e is None:
+            raise EditConflict(f"#{entry_id} は削除されています。書き込みませんでした。")
+        if e["status"] != "pending":
+            raise EditConflict(f"#{entry_id} は開いている間に確定されたため、書き込みませんでした。"
+                               f"確定済みの修正は `/edit {entry_id}` から行ってください。")
+        if fingerprint is not None and self.entry_fingerprint(entry_id) != fingerprint:
+            raise EditConflict(f"#{entry_id} は開いている間に内容が変わったため（再読み取りの適用など）、"
+                               "書き込みませんでした。もう一度開き直してください。")
+        return e
 
     def _audit(self, entry_id: int, action: str, before: dict | None, after: dict | None,
                note: str | None = None) -> None:
@@ -1289,6 +1422,10 @@ class DB:
             self._audit(entry_id, "edit", before, after, note)
             for rid, b, a in changes:
                 self._audit(rid, "edit", b, a, f"元の #{entry_id} の修正に追従")
+            orig_id = before["entry"].get("refund_of")
+            if before["entry"].get("kind") == "refund" and orig_id:
+                # 返金の修正は元の支出の /history にも残す
+                self._audit(orig_id, "refund_edit", before, after, f"返金 #{entry_id} の修正")
         return before, after
 
     # ---- 返金 ----
@@ -1449,7 +1586,19 @@ class DB:
     def reread_proposal(self, proposal_id: int) -> sqlite3.Row | None:
         return self.q1("SELECT * FROM reread_proposals WHERE id=?", (proposal_id,))
 
-    def discard_reread(self, proposal_id: int) -> bool:
+    def reread_proposal_checked(self, proposal_id: int, entry_id: int | None) -> sqlite3.Row | None:
+        """ボタンに埋めた entry ID と照合して提案を返す。合わなければ None（提案IDの再利用対策）。
+
+        entry_id が None（旧形式のボタン）なら照合しない。
+        """
+        p = self.reread_proposal(proposal_id)
+        if p is None or (entry_id is not None and p["entry_id"] != entry_id):
+            return None
+        return p
+
+    def discard_reread(self, proposal_id: int, entry_id: int | None = None) -> bool:
+        if self.reread_proposal_checked(proposal_id, entry_id) is None:
+            return False
         with self.conn:
             cur = self.conn.execute(
                 "UPDATE reread_proposals SET status='discarded', resolved_at=? WHERE id=? AND status='pending'",
@@ -1512,15 +1661,17 @@ class DB:
         }
         return before, after, payload
 
-    def apply_reread(self, proposal_id: int, now: datetime | None = None) -> dict:
+    def apply_reread(self, proposal_id: int, now: datetime | None = None,
+                     entry_id: int | None = None) -> dict:
         """提案どおりに品目・値引き・基本情報を置き換える。
 
         指紋が提案作成時と違う・状態が変わった・処理済み・期限切れなら EditConflict。
         支払方法は今の値があれば残し、正規化した品名が一致する品目は今のカテゴリを引き継ぐ。
         確定済みなら監査ログに前後を残す。entry_id と画像は変わらない。
+        entry_id を渡すと提案の対象と照合し、違えば EditConflict（提案IDの再利用対策）。
         """
         now = now or datetime.now().astimezone()
-        p = self.reread_proposal(proposal_id)
+        p = self.reread_proposal_checked(proposal_id, entry_id)
         if p is None:
             raise EditConflict("この読み直し結果は見つかりません。")
         if p["status"] != "pending":

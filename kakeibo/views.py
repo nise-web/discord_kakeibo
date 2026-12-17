@@ -18,7 +18,7 @@ from . import diffing
 from .db import EditConflict, EditError, RefundError
 from .fx import ExchangeRateError, merge_conversion_memo, resolve_amount_input
 from .processing import check_totals
-from .util import parse_date, parse_yen
+from .util import keep_if_untouched, parse_date, parse_yen, text_input_fit
 
 if TYPE_CHECKING:
     from .bot import KakeiboBot
@@ -29,6 +29,7 @@ SOURCE_LABEL = {"receipt": "レシート", "manual": "手入力", "online": "ネ
                 "subscription": "サブスク"}
 REREAD_SOURCES = ("receipt", "online")
 EMBED_TOTAL_LIMIT = 6000
+EMBED_DESCRIPTION_LIMIT = 4096
 
 
 def _trim(s: str, n: int) -> str:
@@ -41,7 +42,9 @@ def webhook_view(view: discord.ui.View | None):
 
 
 def _fit(em: discord.Embed) -> discord.Embed:
-    """Embed 全体の6000字制限を超えたら説明文を削って収める。"""
+    """説明文の4096字制限と Embed 全体の6000字制限を超えたら、説明文を削って収める。"""
+    if em.description and len(em.description) > EMBED_DESCRIPTION_LIMIT:
+        em.description = _trim(em.description, EMBED_DESCRIPTION_LIMIT)
     over = len(em) - EMBED_TOTAL_LIMIT
     if over > 0 and em.description:
         em.description = _trim(em.description, max(1, len(em.description) - over - 10))
@@ -67,6 +70,28 @@ def _refund_lines(db, entry_id: int) -> list[str]:
         lines.append(f"…ほか {len(state['refunds']) - 5} 件")
     lines.append(f"返金済み ¥{state['confirmed_refunded']:,} ／ 返金できる残り ¥{state['remaining']:,}")
     return lines
+
+
+def _add_duplicate_field(bot: "KakeiboBot", em: discord.Embed, duplicates: list[dict],
+                         lead: str) -> None:
+    lines = []
+    for dup in duplicates:
+        r = dup["entry"]
+        status = "登録済み" if r["status"] == "confirmed" else "未確定"
+        link = ""
+        guild_id = getattr(bot.cfg, "guild_id", None)
+        if guild_id and r["channel_id"] and r["message_id"]:
+            link = (
+                f" [確認画面](https://discord.com/channels/"
+                f"{guild_id}/{r['channel_id']}/{r['message_id']})"
+            )
+        lines.append(
+            f"・#{r['id']} {r['date']} {r['store'] or '（店名なし）'} "
+            f"¥{r['total']:,}（{status}）{link}\n"
+            f"　{'・'.join(dup['reasons'])}"
+        )
+    em.add_field(name="⚠️ 重複の可能性", value=_trim(lead + "\n" + "\n".join(lines), 1024),
+                 inline=False)
 
 
 def entry_embed(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None) -> discord.Embed:
@@ -146,31 +171,9 @@ def entry_embed(bot: "KakeiboBot", entry_id: int, notes: list[str] | None = None
     if not confirmed and e["source"] != "subscription" and not refund:
         duplicates = db.duplicate_candidates(entry_id, limit=3)
         if duplicates:
-            lines = []
-            for dup in duplicates:
-                r = dup["entry"]
-                status = "登録済み" if r["status"] == "confirmed" else "未確定"
-                link = ""
-                guild_id = getattr(bot.cfg, "guild_id", None)
-                if guild_id and r["channel_id"] and r["message_id"]:
-                    link = (
-                        f" [確認画面](https://discord.com/channels/"
-                        f"{guild_id}/{r['channel_id']}/{r['message_id']})"
-                    )
-                lines.append(
-                    f"・#{r['id']} {r['date']} {r['store'] or '（店名なし）'} "
-                    f"¥{r['total']:,}（{status}）{link}\n"
-                    f"　{'・'.join(dup['reasons'])}"
-                )
-            em.add_field(
-                name="⚠️ 重複の可能性",
-                value=_trim(
-                    "過去の登録と一致するものがあります。同じレシートなら破棄してください。\n"
-                    + "\n".join(lines),
-                    1024,
-                ),
-                inline=False,
-            )
+            _add_duplicate_field(
+                bot, em, duplicates,
+                "過去の登録と一致するものがあります。同じレシートなら破棄してください。")
 
     warns = list(notes or [])
     for w in check_totals(e["total"], items):
@@ -197,7 +200,7 @@ def pending_view(db, entry_id: int) -> discord.ui.View | None:
         return refund_view(entry_id)
     charge = db.subscription_charge_by_entry(entry_id)
     if charge and charge["status"] == "pending":
-        return subscription_charge_view(charge["id"])
+        return subscription_charge_view(charge["id"], charge["subscription_id"], charge["entry_id"])
     return entry_view(entry_id, reread=can_reread(e))
 
 
@@ -544,7 +547,7 @@ class RereadAskView(discord.ui.View):
             return
         await interaction.edit_original_response(
             content=None, embed=reread_diff_embed(self.bot, proposal_id),
-            view=reread_result_view(proposal_id))
+            view=reread_result_view(proposal_id, self.entry_id))
 
     @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _):
@@ -590,11 +593,20 @@ def reread_diff_embed(bot: "KakeiboBot", proposal_id: int) -> discord.Embed:
     return _fit(em)
 
 
-def reread_result_view(proposal_id: int) -> discord.ui.View:
+def reread_result_view(proposal_id: int, entry_id: int) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
-    v.add_item(RereadApplyButton(proposal_id))
-    v.add_item(RereadCancelButton(proposal_id))
+    v.add_item(RereadApplyButton(proposal_id, entry_id))
+    v.add_item(RereadCancelButton(proposal_id, entry_id))
     return v
+
+
+def _opt_int(text: str | None) -> int | None:
+    return int(text) if text else None
+
+
+def proposal_template(action: str) -> str:
+    """提案ボタンの custom_id。新形式 kb:<action>:<提案ID>:<entry ID>、旧形式 kb:<action>:<提案ID> も受け付ける。"""
+    return rf"kb:{action}:(?P<id>\d+)(?::(?P<entry>\d+))?"
 
 
 class _ProposalButton:
@@ -603,28 +615,31 @@ class _ProposalButton:
     style = discord.ButtonStyle.secondary
     emoji: str | None = None
 
-    def __init__(self, proposal_id: int):
+    def __init__(self, proposal_id: int, entry_id: int | None = None):
         self.proposal_id = proposal_id
+        self.entry_id = entry_id  # None は旧形式のボタン（照合しない）
+        custom_id = f"kb:{self.action}:{proposal_id}"
+        if entry_id is not None:
+            custom_id += f":{entry_id}"
         super().__init__(discord.ui.Button(
-            label=self.label, style=self.style, emoji=self.emoji,
-            custom_id=f"kb:{self.action}:{proposal_id}"))
+            label=self.label, style=self.style, emoji=self.emoji, custom_id=custom_id))
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match: re.Match[str]):
-        return cls(int(match["id"]))
+        return cls(int(match["id"]), _opt_int(match["entry"]))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _owner_ok(interaction)
 
 
 class RereadApplyButton(_ProposalButton, discord.ui.DynamicItem[discord.ui.Button],
-                        template=r"kb:rrapply:(?P<id>\d+)"):
+                        template=proposal_template("rrapply")):
     action, label, style, emoji = "rrapply", "この内容に置き換える", discord.ButtonStyle.success, "✅"
 
     async def callback(self, interaction: discord.Interaction):
         bot: KakeiboBot = interaction.client  # type: ignore[assignment]
         try:
-            res = bot.db.apply_reread(self.proposal_id)
+            res = bot.db.apply_reread(self.proposal_id, entry_id=self.entry_id)
         except EditConflict as ex:
             await _edit(interaction, content=f"⚠️ {ex}（何も変えていません）", embed=None, view=None)
             return
@@ -640,12 +655,12 @@ class RereadApplyButton(_ProposalButton, discord.ui.DynamicItem[discord.ui.Butto
 
 
 class RereadCancelButton(_ProposalButton, discord.ui.DynamicItem[discord.ui.Button],
-                         template=r"kb:rrcancel:(?P<id>\d+)"):
+                         template=proposal_template("rrcancel")):
     action, label, emoji = "rrcancel", "やめる", "✖️"
 
     async def callback(self, interaction: discord.Interaction):
         bot: KakeiboBot = interaction.client  # type: ignore[assignment]
-        bot.db.discard_reread(self.proposal_id)
+        bot.db.discard_reread(self.proposal_id, entry_id=self.entry_id)
         await _edit(interaction, content="置き換えをやめました。登録は変わっていません。", embed=None, view=None)
 
 
@@ -819,7 +834,12 @@ class ConfirmedEditView(discord.ui.View):
 
 # ---- サブスク請求の確認 ----
 
-def subscription_charge_embed(bot: "KakeiboBot", charge_id: int) -> discord.Embed:
+SUB_DUPLICATE_LEAD = ("同じ支払いをレシート・領収画面で登録済みかもしれません（二重計上になります）。"
+                      "そちらを残すなら「今回は請求なし」、別の支払いなら「重複ではないので登録」を押してください。")
+
+
+def subscription_charge_embed(bot: "KakeiboBot", charge_id: int,
+                              duplicates: list[dict] | None = None) -> discord.Embed:
     charge = bot.db.subscription_charge(charge_id)
     if charge is None:
         return discord.Embed(title="サブスク請求が見つかりません", color=discord.Color.red())
@@ -843,29 +863,54 @@ def subscription_charge_embed(bot: "KakeiboBot", charge_id: int) -> discord.Embe
             em.add_field(name="メモ", value=_trim(charge["memo"], 1024), inline=False)
     elif charge["subscription_status"] == "active":
         em.add_field(name="次回請求予定", value=charge["next_billing_date"], inline=True)
-    return em
+    if duplicates:
+        _add_duplicate_field(bot, em, duplicates, SUB_DUPLICATE_LEAD)
+    return _fit(em)
 
 
-def subscription_charge_view(charge_id: int) -> discord.ui.View:
+def subscription_charge_view(charge_id: int, subscription_id: int, entry_id: int,
+                             duplicate: bool = False) -> discord.ui.View:
+    """サブスク請求の確認ボタン。custom_id に契約IDと entry ID も入れて、押したときに照合する。"""
     v = discord.ui.View(timeout=None)
-    v.add_item(SubConfirmButton(charge_id))
-    v.add_item(SubEditConfirmButton(charge_id))
-    v.add_item(SubSkipButton(charge_id))
-    v.add_item(SubCancelButton(charge_id))
+    first = SubConfirmDupButton if duplicate else SubConfirmButton
+    v.add_item(first(charge_id, subscription_id, entry_id))
+    v.add_item(SubEditConfirmButton(charge_id, subscription_id, entry_id))
+    v.add_item(SubSkipButton(charge_id, subscription_id, entry_id))
+    v.add_item(SubCancelButton(charge_id, subscription_id, entry_id))
     return v
 
 
-async def _load_pending_charge(interaction: discord.Interaction, charge_id: int):
+async def strip_message_view(bot: "KakeiboBot", channel_id: int, message_id: int, content: str) -> bool:
+    """投稿済みメッセージのボタンを外して一言に置き換える。失敗してもログだけ残して False。"""
+    try:
+        ch = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+        msg = await ch.fetch_message(message_id)
+        await msg.edit(content=content, embed=None, view=None)
+        return True
+    except Exception as ex:  # 通信失敗・権限・削除済みなど。呼び出し側の処理は成功扱いにする
+        log.warning("メッセージのボタンを外せませんでした (%s/%s): %s", channel_id, message_id, ex)
+        return False
+
+
+async def _load_pending_charge(interaction: discord.Interaction, button: "_SubButton"):
+    """押されたボタンの請求を読む。ID が合わない（削除後の再利用）なら削除済みとして表示を直す。"""
     bot: KakeiboBot = interaction.client  # type: ignore[assignment]
-    charge = bot.db.subscription_charge(charge_id)
+    charge = bot.db.subscription_charge_checked(
+        button.charge_id, button.subscription_id, button.entry_id)
     if not charge:
         await _edit(interaction, content="このサブスク請求は見つかりません（削除済み）。",
                     embed=None, view=None)
         return None
     if charge["status"] != "pending":
-        await _edit(interaction, embed=subscription_charge_embed(bot, charge_id), view=None)
+        await _edit(interaction, embed=subscription_charge_embed(bot, button.charge_id), view=None)
         return None
     return charge
+
+
+def sub_template(action: str) -> str:
+    """請求ボタンの custom_id。新形式 kb:<action>:<請求ID>:<契約ID>:<entry ID>、
+    旧形式 kb:<action>:<請求ID>（デプロイ前の投稿。照合なし）も受け付ける。"""
+    return rf"kb:{action}:(?P<id>\d+)(?::(?P<sub>\d+):(?P<entry>\d+))?"
 
 
 class _SubButton:
@@ -874,79 +919,195 @@ class _SubButton:
     style = discord.ButtonStyle.secondary
     emoji: str | None = None
 
-    def __init__(self, charge_id: int):
+    def __init__(self, charge_id: int, subscription_id: int | None = None,
+                 entry_id: int | None = None):
         self.charge_id = charge_id
+        # どちらも None は旧形式のボタン（照合しない）
+        if subscription_id is None or entry_id is None:
+            subscription_id = entry_id = None
+        self.subscription_id = subscription_id
+        self.entry_id = entry_id
+        custom_id = f"kb:{self.action}:{charge_id}"
+        if subscription_id is not None:
+            custom_id += f":{subscription_id}:{entry_id}"
         super().__init__(discord.ui.Button(
-            label=self.label, style=self.style, emoji=self.emoji,
-            custom_id=f"kb:{self.action}:{charge_id}"))
+            label=self.label, style=self.style, emoji=self.emoji, custom_id=custom_id))
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match: re.Match[str]):
-        return cls(int(match["id"]))
+        return cls(int(match["id"]), _opt_int(match["sub"]), _opt_int(match["entry"]))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _owner_ok(interaction)
 
 
+async def _confirm_charge_button(interaction: discord.Interaction, button: "_SubButton",
+                                 mark_dup_ok: bool) -> None:
+    bot: KakeiboBot = interaction.client  # type: ignore[assignment]
+    charge = await _load_pending_charge(interaction, button)
+    if not charge:
+        return
+    cands = bot.db.subscription_duplicate_candidates(button.charge_id, limit=20)
+    if cands and not mark_dup_ok:
+        # 通常の「登録」と同じく、重複候補があれば確定を止めて確認してもらう
+        await _edit(interaction,
+                    embed=subscription_charge_embed(bot, button.charge_id, duplicates=cands[:3]),
+                    view=subscription_charge_view(button.charge_id, charge["subscription_id"],
+                                                  charge["entry_id"], duplicate=True))
+        return
+    if not bot.db.confirm_subscription_charge(
+            button.charge_id, subscription_id=charge["subscription_id"], entry_id=charge["entry_id"]):
+        await _edit(interaction, embed=subscription_charge_embed(bot, button.charge_id), view=None)
+        return
+    if cands:
+        bot.db.mark_not_duplicate(charge["entry_id"], [c["entry"]["id"] for c in cands])
+    await _edit(interaction, embed=subscription_charge_embed(bot, button.charge_id), view=None)
+    try:
+        await bot.after_confirm(charge["entry_id"])
+    except Exception:
+        log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", button.charge_id)
+
+
 class SubConfirmButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
-                       template=r"kb:subconfirm:(?P<id>\d+)"):
+                       template=sub_template("subconfirm")):
     action, label, style, emoji = "subconfirm", "登録", discord.ButtonStyle.success, "✅"
 
     async def callback(self, interaction: discord.Interaction):
-        bot: KakeiboBot = interaction.client  # type: ignore[assignment]
-        charge = await _load_pending_charge(interaction, self.charge_id)
-        if not charge:
-            return
-        if not bot.db.confirm_subscription_charge(self.charge_id):
-            await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
-            return
-        await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
-        try:
-            await bot.after_confirm(charge["entry_id"])
-        except Exception:
-            log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", self.charge_id)
+        await _confirm_charge_button(interaction, self, mark_dup_ok=False)
+
+
+class SubConfirmDupButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
+                          template=sub_template("subconfirmdup")):
+    action, label, style, emoji = (
+        "subconfirmdup", "重複ではないので登録", discord.ButtonStyle.success, "✅")
+
+    async def callback(self, interaction: discord.Interaction):
+        await _confirm_charge_button(interaction, self, mark_dup_ok=True)
 
 
 class SubEditConfirmButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
-                           template=r"kb:subedit:(?P<id>\d+)"):
+                           template=sub_template("subedit")):
     action, label, emoji = "subedit", "金額を修正して登録", "✏️"
 
     async def callback(self, interaction: discord.Interaction):
-        charge = await _load_pending_charge(interaction, self.charge_id)
+        charge = await _load_pending_charge(interaction, self)
         if charge:
             await interaction.response.send_modal(
                 SubscriptionChargeModal(interaction.client, charge))
 
 
 class SubSkipButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
-                    template=r"kb:subskip:(?P<id>\d+)"):
+                    template=sub_template("subskip")):
     action, label, emoji = "subskip", "今回は請求なし", "⏭️"
 
     async def callback(self, interaction: discord.Interaction):
         bot: KakeiboBot = interaction.client  # type: ignore[assignment]
-        if not await _load_pending_charge(interaction, self.charge_id):
+        charge = await _load_pending_charge(interaction, self)
+        if not charge:
             return
-        bot.db.skip_subscription_charge(self.charge_id)
+        bot.db.skip_subscription_charge(self.charge_id, subscription_id=charge["subscription_id"],
+                                        entry_id=charge["entry_id"])
         await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
 
 
 class SubCancelButton(_SubButton, discord.ui.DynamicItem[discord.ui.Button],
-                      template=r"kb:subcancel:(?P<id>\d+)"):
+                      template=sub_template("subcancel")):
     action, label, style, emoji = "subcancel", "解約した", discord.ButtonStyle.danger, "🛑"
 
     async def callback(self, interaction: discord.Interaction):
         bot: KakeiboBot = interaction.client  # type: ignore[assignment]
-        if not await _load_pending_charge(interaction, self.charge_id):
+        charge = await _load_pending_charge(interaction, self)
+        if not charge:
             return
-        bot.db.skip_subscription_charge(self.charge_id, cancel_subscription=True)
+        bot.db.skip_subscription_charge(self.charge_id, cancel_subscription=True,
+                                        subscription_id=charge["subscription_id"],
+                                        entry_id=charge["entry_id"])
         await _edit(interaction, embed=subscription_charge_embed(bot, self.charge_id), view=None)
+
+
+async def _finish_charge_edit(bot: "KakeiboBot", reply, charge_id: int, subscription_id: int,
+                              entry_id: int, yen: int, note: str | None, billing_date,
+                              apply_future: bool, channel_message, dup_ids: list[int]) -> None:
+    """「金額を修正して登録」の確定処理（重複確認の後からも呼ぶ）。reply は自分にだけ見える返信。"""
+    db = bot.db
+    try:
+        ok = db.confirm_subscription_charge(
+            charge_id, amount=yen, billing_date=billing_date, apply_future_amount=apply_future,
+            subscription_id=subscription_id, entry_id=entry_id)
+    except ValueError as ex:
+        await reply(str(ex))
+        return
+    except Exception:
+        log.exception("サブスク請求の修正登録に失敗 #%s", charge_id)
+        await reply("登録できませんでした。同じ請求日の履歴が既にある可能性があります。")
+        return
+    if not ok:
+        await reply("この請求は既に処理済みです。")
+        return
+    if dup_ids:
+        db.mark_not_duplicate(entry_id, dup_ids)
+    if apply_future and note:
+        sub = db.subscription(subscription_id)
+        if sub:
+            db.update_subscription(sub["id"], memo=merge_conversion_memo(sub["memo"], note))
+    if channel_message is not None:
+        try:
+            await channel_message.edit(embed=subscription_charge_embed(bot, charge_id), view=None)
+        except discord.HTTPException as ex:
+            log.warning("サブスク請求の確認メッセージの更新に失敗 #%s: %s", charge_id, ex)
+    else:
+        await refresh_message(bot, entry_id)
+    await reply("登録しました。" + (f"\n{note}" if note else ""))
+    try:
+        await bot.after_confirm(entry_id)
+    except Exception:
+        log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", charge_id)
+
+
+class SubDuplicateAskView(discord.ui.View):
+    """「金額を修正して登録」で重複候補があったときの確認（ephemeral なので非永続）。"""
+
+    def __init__(self, bot: "KakeiboBot", params: dict, dup_ids: list[int]):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.params = params
+        self.dup_ids = dup_ids
+        self.used = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _owner_ok(interaction)
+
+    @discord.ui.button(label="重複ではないので登録", style=discord.ButtonStyle.success, emoji="✅")
+    async def go(self, interaction: discord.Interaction, _):
+        if self.used:
+            await _send(interaction, "すでに処理しました。")
+            return
+        self.used = True
+        self.stop()
+        await _edit(interaction, content="登録しています…", embed=None, view=None)
+
+        async def reply(text: str) -> None:
+            try:
+                await interaction.edit_original_response(content=text)
+            except discord.HTTPException as ex:
+                log.warning("応答できませんでした（%s）: %s", ex, text)
+
+        await _finish_charge_edit(self.bot, reply, dup_ids=self.dup_ids, **self.params)
+
+    @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _):
+        self.used = True
+        self.stop()
+        await _edit(interaction, content="登録をやめました。請求は確認待ちのままです。", embed=None, view=None)
 
 
 class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修正して登録"):
     def __init__(self, bot: "KakeiboBot", charge):
         super().__init__(timeout=900)
         self.bot = bot
+        self.charge = charge
         self.charge_id = charge["id"]
+        self.subscription_id = charge["subscription_id"]
         self.entry_id = charge["entry_id"]
         self.amount = discord.ui.TextInput(
             label="実際の請求額（円／$22）", default=str(charge["amount"]), max_length=20)
@@ -972,66 +1133,61 @@ class SubscriptionChargeModal(discord.ui.Modal, title="サブスク請求を修�
             errors.append("請求日の形式が正しくありません。")
         if apply_text not in ("はい", "いいえ", "yes", "no", "y", "n"):
             errors.append("「今後もこの金額にする？」は、はい／いいえで入力してください。")
+        if d:
+            try:
+                self.bot.db.check_charge_date(self.charge, d)
+            except ValueError as ex:
+                errors.append(str(ex))
         if errors:
             await interaction.followup.send("\n".join(errors), ephemeral=True)
             return
         assert resolved is not None
-        try:
-            ok = self.bot.db.confirm_subscription_charge(
-                self.charge_id, amount=resolved.yen, billing_date=d,
-                apply_future_amount=apply_future)
-        except Exception:
-            log.exception("サブスク請求の修正登録に失敗 #%s", self.charge_id)
+
+        async def reply(text: str) -> None:
+            await interaction.followup.send(text, ephemeral=True)
+
+        params = {"charge_id": self.charge_id, "subscription_id": self.subscription_id,
+                  "entry_id": self.entry_id, "yen": resolved.yen, "note": resolved.note,
+                  "billing_date": d, "apply_future": apply_future,
+                  "channel_message": interaction.message}
+        if self.bot.db.subscription_charge_checked(
+                self.charge_id, self.subscription_id, self.entry_id) is None:
+            await reply("このサブスク請求は見つかりません（削除済み）。")
+            return
+        cands = self.bot.db.subscription_duplicate_candidates(
+            self.charge_id, amount=resolved.yen, billing_date=d, limit=20)
+        if cands:
+            # 確定を止め、重複ではないと確かめてから登録する（通常の「登録」と同じ流れ）
+            em = discord.Embed(title=_trim(f"⚠️ 重複の可能性　{self.charge['subscription_name']}", 256),
+                               description=f"請求日: {d.isoformat()}\n金額: **¥{resolved.yen:,}**",
+                               color=discord.Color.orange())
+            _add_duplicate_field(self.bot, em, cands[:3], SUB_DUPLICATE_LEAD)
             await interaction.followup.send(
-                "登録できませんでした。同じ請求日の履歴が既にある可能性があります。",
+                embed=_fit(em), view=SubDuplicateAskView(self.bot, params, [c["entry"]["id"] for c in cands]),
                 ephemeral=True)
             return
-        if not ok:
-            await interaction.followup.send("この請求は既に処理済みです。", ephemeral=True)
-            return
-        if apply_future and resolved.note:
-            charge = self.bot.db.subscription_charge(self.charge_id)
-            sub = self.bot.db.subscription(charge["subscription_id"]) if charge else None
-            if sub:
-                self.bot.db.update_subscription(
-                    sub["id"], memo=merge_conversion_memo(sub["memo"], resolved.note))
-        if interaction.message:
-            await interaction.message.edit(
-                embed=subscription_charge_embed(self.bot, self.charge_id), view=None)
-        else:
-            await refresh_message(self.bot, self.entry_id)
-        await interaction.followup.send(
-            "登録しました。" + (f"\n{resolved.note}" if resolved.note else ""),
-            ephemeral=True)
-        try:
-            await self.bot.after_confirm(self.entry_id)
-        except Exception:
-            log.exception("予算チェックの通知に失敗（サブスク請求 #%s）", self.charge_id)
+        await _finish_charge_edit(self.bot, reply, dup_ids=[], **params)
 
 
 DYNAMIC_ITEMS = (ConfirmButton, ConfirmDuplicateButton, EditBasicButton, EditItemsButton,
-                 DiscardButton, SubConfirmButton, SubEditConfirmButton, SubSkipButton,
-                 SubCancelButton, RefundConfirmButton, RereadButton, RereadApplyButton,
-                 RereadCancelButton, EditConfirmedButton)
+                 DiscardButton, SubConfirmButton, SubConfirmDupButton, SubEditConfirmButton,
+                 SubSkipButton, SubCancelButton, RefundConfirmButton, RereadButton,
+                 RereadApplyButton, RereadCancelButton, EditConfirmedButton)
 
 
 # ---- 基本情報の Modal ----
 
 async def _changed_since_open(interaction: discord.Interaction, bot: "KakeiboBot", entry_id: int,
-                              mode: str):
-    """未確定用の Modal の送信時に、開いたときから状態が変わっていないか確かめる（F5 対策）。
+                              fingerprint: str | None):
+    """未確定用の Modal の送信時に、開いたときから状態・内容が変わっていないか確かめる（F5 対策）。
 
-    変わっていたら書き込まずに知らせて None を返す。
+    削除・確定・内容の変化（開いた時点の指紋と比較）があれば、書き込まずに知らせて None を返す。
     """
-    e = bot.db.entry(entry_id)
-    if e is None:
-        await _send(interaction, f"#{entry_id} は削除されています。書き込みませんでした。")
+    try:
+        return bot.db.check_pending_unchanged(entry_id, fingerprint)
+    except EditConflict as ex:
+        await _send(interaction, str(ex))
         return None
-    if mode == "pending" and e["status"] != "pending":
-        await _send(interaction, f"#{entry_id} は開いている間に確定されたため、書き込みませんでした。"
-                                 f"確定済みの修正は `/edit {entry_id}` から行ってください。")
-        return None
-    return e
 
 
 class BasicModal(discord.ui.Modal, title="基本情報を修正"):
@@ -1040,16 +1196,24 @@ class BasicModal(discord.ui.Modal, title="基本情報を修正"):
         self.bot = bot
         self.entry_id = e["id"]
         self.mode = mode
+        # 未確定でも開いた時点の指紋を持ち、送信時に内容が変わっていたら書き込まない
+        if fingerprint is None and mode == "pending":
+            fingerprint = bot.db.entry_fingerprint(e["id"])
         self.fingerprint = fingerprint
         self.opened = {k: e[k] for k in ("date", "total", "points_used")}
         self.subscription = mode == "confirmed" and e["source"] == "subscription"
         if mode == "confirmed":
             self.title = "店名・支払方法を修正（確定済み）" if self.subscription else "基本情報を修正（確定済み）"
-        self.store = discord.ui.TextInput(label="店名", default=e["store"], required=False, max_length=100)
+        # 長い既存値でも Modal が開けるよう max_length を合わせる（util.text_input_fit）
+        self.store_original = e["store"] or ""
+        store_default, store_max = text_input_fit(self.store_original, 100)
+        self.store = discord.ui.TextInput(label="店名", default=store_default, required=False,
+                                          max_length=store_max)
         self.date = discord.ui.TextInput(label="日付（YYYY-MM-DD）", default=e["date"], max_length=20)
         self.total = discord.ui.TextInput(label="合計（税込・ポイント利用前）", default=str(e["total"]), max_length=12)
+        pay_default, pay_max = text_input_fit(e["payment_name"], 50)
         self.payment = discord.ui.TextInput(
-            label="支払方法", default=e["payment_name"] or "", required=False, max_length=50,
+            label="支払方法", default=pay_default, required=False, max_length=pay_max,
             placeholder="登録済みの名前: " + "、".join(r["name"] for r in bot.db.payment_methods())[:80])
         self.points = discord.ui.TextInput(label="ポイント利用額", default=str(e["points_used"]), max_length=12)
         inputs = (self.store, self.payment) if self.subscription else \
@@ -1084,14 +1248,15 @@ class BasicModal(discord.ui.Modal, title="基本情報を修正"):
             await _send(interaction, "\n".join(errors))
             return
         date_text = self.opened["date"] if self.subscription else d.isoformat()
+        store = keep_if_untouched(self.store.value, self.store.default or "", self.store_original).strip()
         if self.mode == "confirmed":
-            op = {"op": "basic", "store": self.store.value.strip(), "date": date_text,
+            op = {"op": "basic", "store": store, "date": date_text,
                   "total": total, "points_used": points, "payment_method_id": pid}
             await _preview_and_ask(interaction, self.bot, self.entry_id, op, self.fingerprint)
             return
-        if not await _changed_since_open(interaction, self.bot, self.entry_id, self.mode):
+        if not await _changed_since_open(interaction, self.bot, self.entry_id, self.fingerprint):
             return
-        db.update_entry(self.entry_id, store=self.store.value.strip(), date=date_text,
+        db.update_entry(self.entry_id, store=store, date=date_text,
                         total=total, points_used=points, payment_method_id=pid)
         if interaction.message:
             await _edit(interaction, embed=entry_embed(self.bot, self.entry_id),
@@ -1145,7 +1310,7 @@ class ItemPickerView(discord.ui.View):
             if v != "new" and item is None:
                 await _send(interaction, "この品目は削除されています。開き直してください。")
                 return
-            fp = self.bot.db.entry_fingerprint(self.entry_id) if self.mode == "confirmed" else None
+            fp = self.bot.db.entry_fingerprint(self.entry_id)  # 未確定でも送信時の比較に使う
             await interaction.response.send_modal(ItemModal(
                 self.bot, self.entry_id, item, mode=self.mode, fingerprint=fp,
                 category_only=self.mode == "confirmed" and self.subscription))
@@ -1163,13 +1328,19 @@ class ItemModal(discord.ui.Modal):
         self.entry_id = entry_id
         self.item = item
         self.mode = mode
+        # 未確定でも開いた時点の指紋を持ち、送信時に内容が変わっていたら書き込まない
+        if fingerprint is None and mode == "pending":
+            fingerprint = bot.db.entry_fingerprint(entry_id)
         self.fingerprint = fingerprint
         self.category_only = category_only
         cats = bot.db.category_names()
         # 既存の品目は空にして送ると削除なので任意入力、追加のときは必須
+        # 長い既存の品名でも Modal が開けるよう max_length を合わせる（util.text_input_fit）
+        self.name_original = item["name"] if item else ""
+        name_default, name_max = text_input_fit(self.name_original, 100)
         self.name = discord.ui.TextInput(label="品名（空にすると削除）" if item else "品名",
-                                         default=item["name"] if item else "",
-                                         required=item is None, max_length=100)
+                                         default=name_default,
+                                         required=item is None, max_length=name_max)
         self.price = discord.ui.TextInput(label="定価（税込・数量込み）", default=str(item["list_price"]) if item else "",
                                           max_length=12)
         self.qty = discord.ui.TextInput(label="数量", default=str(item["quantity"]) if item else "1", max_length=6)
@@ -1195,13 +1366,13 @@ class ItemModal(discord.ui.Modal):
                   "list_price": it["list_price"], "discount": it["discount"], "category_id": cid}
             await _preview_and_ask(interaction, self.bot, self.entry_id, op, self.fingerprint)
             return
-        name = self.name.value.strip()
+        name = keep_if_untouched(self.name.value, self.name.default or "", self.name_original).strip()
         if self.item is not None and not name:
             if self.mode == "confirmed":
                 await _preview_and_ask(interaction, self.bot, self.entry_id,
                                        {"op": "item_delete", "item_id": self.item["id"]}, self.fingerprint)
                 return
-            if not await _changed_since_open(interaction, self.bot, self.entry_id, self.mode):
+            if not await _changed_since_open(interaction, self.bot, self.entry_id, self.fingerprint):
                 return
             db.delete_item(self.item["id"])
             await _edit(interaction, content=f"「{self.item['name']}」を削除しました。", view=None)
@@ -1229,7 +1400,7 @@ class ItemModal(discord.ui.Modal):
                       "list_price": price, "discount": disc, "category_id": cid}
             await _preview_and_ask(interaction, self.bot, self.entry_id, op, self.fingerprint)
             return
-        if not await _changed_since_open(interaction, self.bot, self.entry_id, self.mode):
+        if not await _changed_since_open(interaction, self.bot, self.entry_id, self.fingerprint):
             return
         if self.item is None:
             db.add_item(self.entry_id, name, qty, price, disc, cid)

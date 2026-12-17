@@ -58,7 +58,9 @@ def to_gemini_schema(s: Any) -> Any:
 class GeminiAI:
     def __init__(self, api_key: str, model: str, *, timeout_s: int = 180, attempts: int = 2):
         self.model = model or DEFAULT_MODEL
-        # 呼び出しに成功するたびに呼ぶ関数（Bot が回数の記録に使う）。例外は握りつぶす。
+        # API を呼ぶ直前に毎回呼ぶ関数（Bot が回数の記録に使う）。失敗した呼び出しも数える。
+        # 例外は握りつぶす。SDK 内の自動リトライ（attempts）は外から見えないため1回と数える
+        # （実際の消費は表示より多いことがある）。
         self.on_call = None
         # ライブラリ既定の自動リトライ（429で最大5回）だと回数制限のとき長く固まるので、回数と時間を絞る
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(
@@ -71,6 +73,12 @@ class GeminiAI:
         if schema is not None:
             cfg["response_mime_type"] = "application/json"
             cfg["response_schema"] = to_gemini_schema(schema)
+        # 成功・失敗にかかわらず、呼び出しを試みた時点で数える（429 などでも枠を消費しうるため）
+        if self.on_call is not None:
+            try:
+                self.on_call()
+            except Exception:
+                log.exception("AI呼び出し回数の記録に失敗")
         try:
             resp = await self.client.aio.models.generate_content(
                 model=self.model, contents=contents, config=types.GenerateContentConfig(**cfg))
@@ -92,11 +100,6 @@ class GeminiAI:
             raise TransientAIError("Gemini の応答が時間内に返ってきませんでした。") from e
         except Exception as e:  # 通信エラーなど
             raise TransientAIError(f"Gemini APIに接続できませんでした: {e}") from e
-        if self.on_call is not None:
-            try:
-                self.on_call()
-            except Exception:
-                log.exception("AI呼び出し回数の記録に失敗")
         text = resp.text
         if not text:
             reason = resp.candidates[0].finish_reason if resp.candidates else "不明"

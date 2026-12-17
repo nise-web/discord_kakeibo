@@ -17,7 +17,8 @@ BASIC_FIELDS = (
 )
 
 ACTION_LABEL = {"edit": "✏️ 修正", "reread": "🔄 再読み取り", "delete": "🗑 削除",
-                "refund_create": "↩️ 返金を登録"}
+                "refund_create": "↩️ 返金を登録", "refund_edit": "↩️ 返金を修正",
+                "refund_delete": "↩️ 返金を削除"}
 
 
 def _yen(v) -> str:
@@ -124,8 +125,8 @@ def audit_summary(row) -> str:
         e = before["entry"]
         return (f"{head}{note}\n　削除前: {e.get('date')} {e.get('store') or '（店名なし）'} "
                 f"{_yen(e.get('total'))}・品目{len(before['items'])}件")
-    if action == "refund_create" and after:
-        e = after["entry"]
+    if action in ("refund_create", "refund_delete") and (after or before):
+        e = (after or before)["entry"]
         return f"{head}{note}\n　#{e.get('id')} {e.get('date')} {_yen(e.get('total'))}"
     if before and after:
         d = snapshot_diff(before, after, include_equal=False)

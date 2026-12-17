@@ -58,6 +58,8 @@ def to_gemini_schema(s: Any) -> Any:
 class GeminiAI:
     def __init__(self, api_key: str, model: str, *, timeout_s: int = 180, attempts: int = 2):
         self.model = model or DEFAULT_MODEL
+        # 呼び出しに成功するたびに呼ぶ関数（Bot が回数の記録に使う）。例外は握りつぶす。
+        self.on_call = None
         # ライブラリ既定の自動リトライ（429で最大5回）だと回数制限のとき長く固まるので、回数と時間を絞る
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(
             timeout=timeout_s * 1000,
@@ -90,6 +92,11 @@ class GeminiAI:
             raise TransientAIError("Gemini の応答が時間内に返ってきませんでした。") from e
         except Exception as e:  # 通信エラーなど
             raise TransientAIError(f"Gemini APIに接続できませんでした: {e}") from e
+        if self.on_call is not None:
+            try:
+                self.on_call()
+            except Exception:
+                log.exception("AI呼び出し回数の記録に失敗")
         text = resp.text
         if not text:
             reason = resp.candidates[0].finish_reason if resp.candidates else "不明"

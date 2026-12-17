@@ -10,6 +10,11 @@ from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 
 
+REFUND_WORDS = ("返品", "返金", "取消", "取り消し")
+REFUND_WARNING = ("↩️ 返品レシートの可能性があります。このまま登録すると支出として計上されます。"
+                  "返金は元の支出に対して /refund で登録してください。")
+
+
 def round_yen(x: Fraction | Decimal | int) -> int:
     if isinstance(x, Fraction):
         x = Decimal(x.numerator) / Decimal(x.denominator)
@@ -59,9 +64,12 @@ def normalize(raw: dict, today: date, category_names: list[str]) -> Normalized:
     items: list[dict] = []
     item_discount_lines: list[tuple[int, str, int]] = []   # (item_index, name, 金額(印字のまま))
     wide_discount_lines: list[tuple[str, int]] = []
+    negative_item = False
     for line in raw.get("lines") or []:
         kind = line.get("kind")
         name = (line.get("name") or "").strip()
+        if kind in ("item", "fee") and _int(line.get("amount")) < 0:
+            negative_item = True
         amount = abs(_int(line.get("amount")))
         if kind in ("item", "fee"):
             rate = _int(line.get("tax_rate"), 10)
@@ -179,6 +187,12 @@ def normalize(raw: dict, today: date, category_names: list[str]) -> Normalized:
     points = max(0, _int(raw.get("points_used")))
     if points > total:
         warnings.append("ポイント利用額が合計を超えています。")
+
+    # 金額は abs() で正にしているので、返品レシートは正の支出として読まれる。気づけるように警告だけ出す。
+    texts = [raw.get("store") or ""] + [it["name"] for it in out_items]
+    if (negative_item or (raw.get("total") is not None and _int(raw.get("total")) < 0)
+            or any(any(w in t for w in REFUND_WORDS) for t in texts)):
+        warnings.append(REFUND_WARNING)
 
     entry = {
         "date": entry_date.isoformat(),

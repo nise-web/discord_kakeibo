@@ -14,17 +14,18 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from . import reports, stats
+from . import diffing, quality, reports, stats
 from . import subscriptions as subs
 from .ai import AI, AIError, QuotaError, RateLimitError, TransientAIError
 from .config import Config
-from .db import DB, PAYMENT_KINDS
+from .db import DB, PAYMENT_KINDS, RefundError
 from .fx import ExchangeRateError, merge_conversion_memo, resolve_amount_input
 from .imaging import PDF, guess_media_type, save_original, shrink_for_ai
 from .processing import normalize
 from .util import parse_date, parse_future_date, parse_month
-from .views import (DYNAMIC_ITEMS, DeleteConfirmView, entry_embed, entry_view,
-                    subscription_charge_embed, subscription_charge_view)
+from .views import (DYNAMIC_ITEMS, CheckDismissView, DeleteConfirmView, edit_panel, entry_embed,
+                    pending_view, post_refund, reread_problem, show_view, subscription_charge_embed,
+                    subscription_charge_view, webhook_view)
 
 log = logging.getLogger("kakeibo")
 
@@ -42,11 +43,6 @@ class DuplicateReceiptError(Exception):
     def __init__(self, entry_id: int):
         super().__init__(f"同じ画像が既に #{entry_id} として登録されています。")
         self.entry_id = entry_id
-
-
-def webhook_view(view: discord.ui.View | None):
-    """Webhook.send は view=None を受け付けないため、未指定を表す MISSING に変える。"""
-    return view if view is not None else discord.utils.MISSING
 
 
 class KakeiboBot(commands.Bot):
@@ -69,6 +65,8 @@ class KakeiboBot(commands.Bot):
         self._queue_paused_until: datetime | None = None
         self._queue_lock = asyncio.Lock()
         self._reading_image_hashes: dict[str, asyncio.Event] = {}
+        self._rereading_entries: set[int] = set()
+        self.ai.on_call = self._record_ai_call
 
     # ---- 共通 ----
     def now(self) -> datetime:
@@ -99,13 +97,25 @@ class KakeiboBot(commands.Bot):
             return None
 
     def delete_entry_with_image(self, entry_id: int) -> None:
+        """登録と元画像を消す。DBが断った場合（返金付きなど）は画像も残す。"""
         e = self.db.entry(entry_id)
+        self.db.delete_entry(entry_id)  # RefundError ならここで止まる
         if e and e["image_path"]:
             try:
                 Path(e["image_path"]).unlink(missing_ok=True)
             except OSError:
                 pass
-        self.db.delete_entry(entry_id)
+
+    # ---- AIの呼び出し回数（無料枠の目安表示用。太平洋時間の日付で数える） ----
+    @staticmethod
+    def _pacific_day() -> str:
+        return datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+
+    def _record_ai_call(self) -> None:
+        self.db.record_ai_call(self._pacific_day())
+
+    def ai_calls_today(self) -> int:
+        return self.db.ai_call_count(self._pacific_day())
 
     def duplicate_receipt_message(self, entry_id: int):
         e = self.db.entry(entry_id)
@@ -119,11 +129,11 @@ class KakeiboBot(commands.Bot):
                 f"\n下のボタンは既存の #{entry_id} に対する操作です。"
                 "「破棄」を押すと既存の登録と画像が消えます。")
         else:
-            content += "\n読み直したい場合は、先に既存の登録を削除してください。"
+            content += f"\n読み直したい場合は `/edit {entry_id}` の「再読み取り」を使ってください（差分を確認してから置き換え）。"
         embed = entry_embed(
             self, entry_id,
             ["同じ画像ファイルの再投稿です。既存の登録を表示しています。"])
-        view = entry_view(entry_id) if e and e["status"] == "pending" else None
+        view = pending_view(self.db, entry_id) if e and e["status"] == "pending" else None
         return content, embed, view
 
     def existing_duplicate_entry_id(self, data: bytes) -> int | None:
@@ -176,40 +186,90 @@ class KakeiboBot(commands.Bot):
             self._reading_image_hashes.pop(image_hash, None)
             done.set()
 
-    async def _read_receipt_once(self, data: bytes, filename: str, media: str,
-                                 image_hash: str):
-        today = self.today()
-        # 画像の保存・縮小はPiだと重いので別スレッドで（その間もボタンに応答できるように）
-        path = await asyncio.to_thread(save_original, self.cfg.image_dir, data, filename, today)
+    async def _extract(self, data: bytes, media: str, today: date) -> dict:
+        """画像を縮小→AIで読む→正規化→品目を組み立てる（新規の読み取りと再読み取りで共用）。
+
+        保存・重複チェックはしない。AIError（not_receipt を含む）はそのまま上げる。
+        """
         if media == PDF:
             send, send_type = data, PDF
         else:
+            # 縮小はPiだと重いので別スレッドで（その間もボタンに応答できるように）
             send, send_type = await asyncio.to_thread(shrink_for_ai, data, self.cfg.max_image_px)
         cats = self.db.category_names()
         pays = [r["name"] for r in self.db.payment_methods()]
-        try:
-            raw, raw_text = await self.ai.extract_receipt(send, send_type, cats, pays, today.isoformat())
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
+        raw, raw_text = await self.ai.extract_receipt(send, send_type, cats, pays, today.isoformat())
         if raw.get("document_type") == "not_receipt":
-            path.unlink(missing_ok=True)
             raise AIError("レシート・領収書・注文画面ではないようです。")
         norm = normalize(raw, today, cats)
         pid = self.db.payment_method_id(norm.entry["payment_hint"]) or \
             self.db.find_payment_method(norm.entry["payment_text"])
-        entry = {**norm.entry, "payment_method_id": pid, "image_path": str(path),
-                 "image_hash": image_hash, "ai_raw": raw_text}
         items = [{**it, "category_id": self.db.category_id(it["category"])} for it in norm.items]
+        notes = list(norm.warnings)
+        if raw.get("notes"):
+            notes.append(f"AIのメモ: {raw['notes']}")
+        return {"entry": {**norm.entry, "payment_method_id": pid}, "items": items,
+                "discounts": norm.discounts, "notes": notes, "raw_text": raw_text}
+
+    async def _read_receipt_once(self, data: bytes, filename: str, media: str,
+                                 image_hash: str):
+        today = self.today()
+        # 画像の保存はPiだと重いので別スレッドで（その間もボタンに応答できるように）
+        path = await asyncio.to_thread(save_original, self.cfg.image_dir, data, filename, today)
+        try:
+            ext = await self._extract(data, media, today)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        entry = {**ext["entry"], "image_path": str(path), "image_hash": image_hash,
+                 "ai_raw": ext["raw_text"]}
         existing = self.db.entry_by_image_hash(image_hash)
         if existing:
             path.unlink(missing_ok=True)
             raise DuplicateReceiptError(existing["id"])
-        entry_id = self.db.create_entry(entry, items, norm.discounts)
-        notes = list(norm.warnings)
-        if raw.get("notes"):
-            notes.append(f"AIのメモ: {raw['notes']}")
-        return entry_id, notes
+        entry_id = self.db.create_entry(entry, ext["items"], ext["discounts"])
+        return entry_id, ext["notes"]
+
+    async def reread_entry(self, entry_id: int) -> int:
+        """保存済みの元画像をAIで1回だけ読み直し、提案として保存して提案IDを返す。
+
+        entry 自体は変えない（差分を見て「置き換える」を押したときに apply_reread で反映）。
+        新規保存・重複チェック・キューは通さない。枠の制限中は AI を呼ばずに断る。
+        """
+        if not hasattr(self, "_rereading_entries"):
+            self._rereading_entries = set()
+        problem = reread_problem(self, entry_id)
+        if problem:
+            raise AIError(problem)
+        e = self.db.entry(entry_id)
+        path = Path(e["image_path"])
+        media = guess_media_type(path.name, None)
+        if not media:
+            raise AIError("元画像の形式が読み取りに対応していません。")
+        base_fp = self.db.entry_fingerprint(entry_id)
+        self._rereading_entries.add(entry_id)
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+            try:
+                ext = await self._extract(data, media, self.today())
+            except QuotaError as ex:
+                self._quota_blocked_until = self._next_quota_reset()
+                raise AIError(f"⏸ 無料枠の回数制限に達しました。{self._quota_blocked_until:%m/%d %H:%M} 以降に"
+                              "もう一度押してください（キューには入れていません。登録は変わっていません）。") from ex
+            except RateLimitError as ex:
+                self._pause_queue(timedelta(seconds=70))
+                raise AIError("⏸ AIが混み合っています（レート制限）。1〜2分後にもう一度押してください"
+                              "（キューには入れていません）。") from ex
+            except TransientAIError as ex:
+                raise AIError(f"AI側が一時的に混み合っています。少し後にもう一度押してください（{ex}）。") from ex
+        except OSError as ex:
+            raise AIError("元画像を読み込めませんでした。") from ex
+        finally:
+            self._rereading_entries.discard(entry_id)
+        payload = {"entry": {k: ext["entry"].get(k) for k in
+                             ("date", "store", "total", "points_used", "payment_method_id", "source")},
+                   "items": ext["items"], "discounts": ext["discounts"], "notes": ext["notes"]}
+        return self.db.create_reread_proposal(entry_id, ext["raw_text"], payload, base_fp)
 
     async def after_confirm(self, entry_id: int) -> None:
         """登録確定後：予算チェック → #alert"""
@@ -280,7 +340,8 @@ class KakeiboBot(commands.Bot):
                     await message.remove_reaction("⏳", self.user)
                 except discord.HTTPException:
                     pass
-            sent = await message.reply(embed=entry_embed(self, entry_id, notes), view=entry_view(entry_id))
+            sent = await message.reply(embed=entry_embed(self, entry_id, notes),
+                                       view=pending_view(self.db, entry_id))
             self.db.update_entry(entry_id, channel_id=sent.channel.id, message_id=sent.id)
 
     # ---- シャロ経由のキュー取り込み ----
@@ -296,7 +357,7 @@ class KakeiboBot(commands.Bot):
 
     def _quota_until(self) -> datetime | None:
         """回数制限で止めている間はその解除時刻、そうでなければ None。"""
-        until = self._quota_blocked_until
+        until = getattr(self, "_quota_blocked_until", None)
         if until is not None and self.now() < until:
             return until
         return None
@@ -491,7 +552,7 @@ class KakeiboBot(commands.Bot):
                 continue
             sent = await channel.send(
                 content=f"📥 キューから取り込みました（{path.name}）",
-                embed=entry_embed(self, entry_id, notes), view=entry_view(entry_id))
+                embed=entry_embed(self, entry_id, notes), view=pending_view(self.db, entry_id))
             self.db.update_entry(entry_id, channel_id=sent.channel.id, message_id=sent.id)
             self._move_queue_file(path, "done")
             log.info("キュー取り込み完了: %s -> entry #%s", path.name, entry_id)
@@ -503,6 +564,8 @@ class KakeiboBot(commands.Bot):
             await self._run_reports()
             await self._run_subscriptions()
             await self._remind_pending()
+            # 24時間を過ぎた再読み取りの提案を破棄扱いにする（/check は読み取り専用なのでここで掃除）
+            self.db.expire_reread_proposals()
         except Exception:
             log.exception("定期処理でエラー")
 
@@ -648,10 +711,27 @@ class KakeiboBot(commands.Bot):
         for r in rows:
             link = (f"https://discord.com/channels/{ch.guild.id}/{r['channel_id']}/{r['message_id']}"
                     if r["message_id"] and getattr(ch, "guild", None) else "")
-            kind = "🔁 サブスク" if r["source"] == "subscription" else "🧾"
+            kind = ("🔁 サブスク" if r["source"] == "subscription"
+                    else "↩️ 返金" if r["kind"] == "refund" else "🧾")
             lines.append(f"・{kind} #{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
             self.db.log_notification("pending_reminder", str(r["id"]))
         await ch.send("\n".join(lines)[:2000])
+
+
+SOURCE_ICON = {"receipt": "🧾", "manual": "✍️", "online": "🛒", "subscription": "🔁"}
+
+
+def entry_line(r) -> str:
+    """/list・/search の1行。返金は ↩️、元の支出には返金済み額を付ける。"""
+    st = "📝" if r["status"] == "pending" else "✅"
+    store = (r["store"] or "（店名なし）")[:20]
+    if r["kind"] == "refund":
+        return (f"{st} `#{r['id']:>4}` {r['date']} ↩️ {store}　**−¥{-int(r['total']):,}**"
+                f"（#{r['refund_of']} の返金）　{r['payment_name'] or ''}")
+    refunded = r["refunded"] if "refunded" in r.keys() else 0
+    extra = f"（返金済み ¥{refunded:,}）" if refunded else ""
+    return (f"{st} `#{r['id']:>4}` {r['date']} {SOURCE_ICON.get(r['source'], '')} {store}"
+            f"　**¥{r['total']:,}**{extra}　{r['payment_name'] or ''}")
 
 
 async def send_report(channel, rep: reports.Report) -> None:
@@ -672,14 +752,16 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
             "・`/receipt 画像` でファイルを指定して読み取る\n"
             "・`/add 金額:1200 内容:ランチ` で手入力（カテゴリ・支払方法・日付は省略可）\n"
             "金額は `$22` / `22USD` / `22ドル` と入れると、最新為替で円換算します。\n"
-            "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。\n"
+            "読み取り結果は未確定で出ます。内容を見て **登録／基本情報を修正／品目を修正／破棄** を押してください。"
+            "画像のある登録には **再読み取り** もあります（AIを1回使う確認→差分を見て置き換え）。\n"
             "同じ画像の再投稿は既存登録を表示して読み直しません。日付と合計が一致し、店名か品目構成も一致する過去登録がある場合は、重複候補として表示し、「登録」を押したときに再確認します。別物なら「重複ではないので登録」で確定できます。"
         ),
         inline=False,
     )
     receipt.add_field(
-        name="見る・消す",
-        value="`/list` 最近の登録　`/show ID` 詳細と元画像　`/delete ID` 確認付き削除",
+        name="見る・探す・消す",
+        value=("`/list` 最近の登録　`/show ID` 詳細と元画像　`/search` 条件で検索　`/delete ID` 確認付き削除\n"
+               "確定済みを消すと、削除前の内容を監査ログに残します（`/history ID`）。"),
         inline=False,
     )
     receipt.add_field(
@@ -754,6 +836,36 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
         inline=False,
     )
 
+    edit = discord.Embed(title="✏️ 確認・修正・返金", color=discord.Color.blurple())
+    edit.add_field(
+        name="品質チェック",
+        value=("`/check [種類]` 未確定の放置・支払方法未設定・合計の不一致・品目0件・日付や金額の異常・"
+               "重複候補・元画像なし・サブスクの放置を数えて、IDを出します（読み取りのみ・自分にだけ表示）。"
+               "要確認のものは「問題なし」を選ぶと次回から出しません。"),
+        inline=False,
+    )
+    edit.add_field(
+        name="確定済みを直す",
+        value=("`/edit ID`（または `/show` の「修正」）→ 修正内容を送ると変更前→変更後の差分が出ます。"
+               "「この内容で修正」で確定のまま直し、監査ログに残します。`/history ID` で履歴を確認できます。\n"
+               "最後の1品目は消せません。サブスク由来は店名・支払方法・カテゴリだけ直せます。"),
+        inline=False,
+    )
+    edit.add_field(
+        name="キャンセル・返品・返金の使い分け",
+        value=("・未確定 → 確認画面の「破棄」\n"
+               "・確定済みで実際には請求されていない（注文の取消など） → `/delete ID`（監査ログあり）\n"
+               "・請求された後にお金が戻った → `/refund 元のID [品目] [金額] [日付] [メモ]` または `/edit` の「返金・返品」。"
+               "金額を省くと残り全額。未確定で出るので「登録」で確定し、**返金日の月**に差し引きます。"
+               "返金が付いた支出は、返金を消すまで削除できません。"),
+        inline=False,
+    )
+    edit.add_field(
+        name="未実装（予定）",
+        value="カード明細CSVとの照合、予定支出・イベント予算は、まだありません。",
+        inline=False,
+    )
+
     config = discord.Embed(title="⚙️ 設定", color=discord.Color.blurple())
     config.add_field(
         name="チャンネルと時刻",
@@ -764,12 +876,12 @@ def help_embeds(topic: str = "all") -> list[discord.Embed]:
         ),
         inline=False,
     )
-    config.set_footer(text="項目を絞る: /help レシート / 集計 / サブスク / 設定")
+    config.set_footer(text="項目を絞る: /help レシート / 修正・返金 / 集計 / サブスク / 設定")
 
-    all_embeds = {"receipt": receipt, "summary": summary, "sub": sub, "config": config}
+    all_embeds = {"receipt": receipt, "edit": edit, "summary": summary, "sub": sub, "config": config}
     if topic in all_embeds:
         return [all_embeds[topic]]
-    return [receipt, summary, sub, config]
+    return [receipt, edit, summary, sub, config]
 
 
 # =====================================================================
@@ -810,6 +922,7 @@ def register_commands(bot: KakeiboBot) -> None:
     @app_commands.choices(topic=[
         app_commands.Choice(name="すべて", value="all"),
         app_commands.Choice(name="レシート", value="receipt"),
+        app_commands.Choice(name="修正・返金", value="edit"),
         app_commands.Choice(name="集計", value="summary"),
         app_commands.Choice(name="サブスク", value="sub"),
         app_commands.Choice(name="設定", value="config"),
@@ -858,7 +971,7 @@ def register_commands(bot: KakeiboBot) -> None:
             await interaction.followup.send(text or f"❌ {e}")
             return
         msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),
-                                              view=entry_view(entry_id), wait=True)
+                                              view=webhook_view(pending_view(db, entry_id)), wait=True)
         db.update_entry(entry_id, channel_id=msg.channel.id, message_id=msg.id)
 
     # ---- /add ----
@@ -911,7 +1024,7 @@ def register_commands(bot: KakeiboBot) -> None:
                 "tax_rate": 10, "category_id": db.category_id(category) or db.other_category_id()}
         entry_id = db.create_entry(entry, [item], [])
         msg = await interaction.followup.send(embed=entry_embed(bot, entry_id, notes),
-                                              view=entry_view(entry_id), wait=True)
+                                              view=webhook_view(pending_view(db, entry_id)), wait=True)
         db.update_entry(entry_id, channel_id=msg.channel.id, message_id=msg.id)
 
     # ---- /list ----
@@ -922,14 +1035,9 @@ def register_commands(bot: KakeiboBot) -> None:
         if not rows:
             await interaction.response.send_message("まだ登録がありません。", ephemeral=True)
             return
-        lines = []
-        for r in rows:
-            st = "📝" if r["status"] == "pending" else "✅"
-            src = {"receipt": "🧾", "manual": "✍️", "online": "🛒", "subscription": "🔁"}.get(r["source"], "")
-            lines.append(f"{st} `#{r['id']:>4}` {r['date']} {src} {(r['store'] or '（店名なし）')[:20]}"
-                         f"　**¥{r['total']:,}**　{r['payment_name'] or ''}")
-        em = discord.Embed(title=f"最近の登録（{len(rows)}件）", description="\n".join(lines)[:4096])
-        em.set_footer(text="📝=未確定 ✅=登録済み ／ 詳細は /show ID")
+        em = discord.Embed(title=f"最近の登録（{len(rows)}件）",
+                           description=diffing.clip_lines([entry_line(r) for r in rows], 4096))
+        em.set_footer(text="📝=未確定 ✅=登録済み ↩️=返金 ／ 詳細は /show ID")
         await interaction.response.send_message(embed=em)
 
     # ---- /show ----
@@ -952,25 +1060,221 @@ def register_commands(bot: KakeiboBot) -> None:
             files.append(discord.File(p, filename=f"receipt_{entry_id}{p.suffix}"))
             if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
                 em.set_image(url=f"attachment://receipt_{entry_id}{p.suffix}")
-        charge = db.subscription_charge_by_entry(entry_id)
-        if e["status"] != "pending":
-            view = discord.utils.MISSING
-        elif charge and charge["status"] == "pending":
-            view = subscription_charge_view(charge["id"])
-        else:
-            view = entry_view(entry_id)
+        # 未確定は確認画面と同じボタン、確定済みは［修正］（/edit と同じ画面を自分にだけ出す）
+        view = show_view(db, entry_id) or discord.utils.MISSING
         await interaction.response.send_message(embed=em, files=files, view=view)
 
     # ---- /delete ----
     @tree.command(name="delete", description="登録を削除する（確認あり）")
     @app_commands.rename(entry_id="id")
     async def delete(interaction: discord.Interaction, entry_id: int):
-        if not db.entry(entry_id):
+        e = db.entry(entry_id)
+        if not e:
             await interaction.response.send_message(f"#{entry_id} は見つかりません。", ephemeral=True)
             return
-        await interaction.response.send_message(f"#{entry_id} を削除しますか？",
+        refunds = db.refunds_of(entry_id)
+        if refunds:
+            ids = "、".join(f"#{r['id']}" for r in refunds)
+            await interaction.response.send_message(
+                f"#{entry_id} には返金（{ids}）が付いているため削除できません。先に返金を削除してください。",
+                ephemeral=True)
+            return
+        text = f"#{entry_id} を削除しますか？"
+        if e["status"] == "confirmed":
+            text += ("\n確定済みのため、削除前の内容を監査ログに残します（`/history ID`）。"
+                     "請求された後にお金が戻ったのなら、削除ではなく `/refund` を使ってください。")
+        await interaction.response.send_message(text,
                                                 embed=entry_embed(bot, entry_id),
                                                 view=DeleteConfirmView(bot, entry_id), ephemeral=True)
+
+    # ---- /check ----
+    @tree.command(name="check", description="データの品質チェック（読み取りのみ・自分にだけ表示）")
+    @app_commands.rename(kind="種類")
+    @app_commands.choices(kind=[app_commands.Choice(name=label, value=key)
+                                for key, label, _ in quality.CHECKS])
+    async def check_cmd(interaction: discord.Interaction,
+                        kind: app_commands.Choice[str] | None = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        results = quality.run_checks(db, bot.today())
+        if kind:
+            results = [r for r in results if r.key == kind.value]
+        icon = {quality.LEVEL_ACTION: "🔴", quality.LEVEL_REVIEW: "🟡", quality.LEVEL_INFO: "ℹ️"}
+        em = discord.Embed(title="🔍 データ品質チェック", color=discord.Color.blurple())
+        dismiss: list[tuple[str, str, str]] = []
+        for r in results:
+            if r.count == 0 and not kind:
+                continue
+            if r.key in ("duplicate", "subscription", "reference"):
+                body = r.lines[:5] + ([f"…ほか {len(r.lines) - 5} 件"] if len(r.lines) > 5 else [])
+            else:
+                ids = " ".join(f"#{i}" for i in r.ids[:5])
+                body = [ids + (f" ほか{len(r.ids) - 5}件" if len(r.ids) > 5 else "")] if r.ids else []
+            if r.count == 0:
+                body = ["該当なし ✅"]
+            name = f"{icon[r.level]} {r.level}: {r.label}（{r.count}件）"
+            em.add_field(name=name[:256], value=diffing.clip_lines(body, 1024), inline=False)
+            if r.key in quality.DISMISSABLE:
+                dismiss += r.dismiss
+        if not em.fields:
+            em.description = "問題は見つかりませんでした ✅"
+        else:
+            em.set_footer(text="詳細は /show ID、確定済みの修正は /edit ID。このチェックはデータを変更しません")
+        view = CheckDismissView(bot, dismiss) if dismiss else None
+        await interaction.followup.send(embed=em, view=webhook_view(view), ephemeral=True)
+
+    # ---- /search ----
+    source_choices = [app_commands.Choice(name=v, value=k) for k, v in
+                      (("receipt", "レシート"), ("manual", "手入力"), ("online", "ネット"),
+                       ("subscription", "サブスク"))]
+
+    async def payment_search_ac(_: discord.Interaction, current: str):
+        names = ["未設定"] + [r["name"] for r in db.payment_methods()]
+        return [app_commands.Choice(name=n, value=n) for n in names if current.lower() in n.lower()][:25]
+
+    @tree.command(name="search", description="登録を検索する（読み取りのみ・自分にだけ表示）")
+    @app_commands.rename(keyword="キーワード", month="年月", start="開始", end="終了",
+                         min_amount="最小金額", max_amount="最大金額", category="カテゴリ",
+                         payment="支払方法", source="入力元", status="状態")
+    @app_commands.describe(keyword="店名・品名の一部", month="2026-11 / 11 / 先月",
+                           start="開始日 YYYY-MM-DD", end="終了日 YYYY-MM-DD",
+                           min_amount="合計がこの金額以上", max_amount="合計がこの金額以下",
+                           payment="「未設定」も指定可")
+    @app_commands.choices(source=source_choices, status=[
+        app_commands.Choice(name="未確定", value="pending"),
+        app_commands.Choice(name="登録済み", value="confirmed")])
+    @app_commands.autocomplete(category=category_ac, payment=payment_search_ac)
+    async def search_cmd(interaction: discord.Interaction, keyword: str | None = None,
+                         month: str | None = None, start: str | None = None, end: str | None = None,
+                         min_amount: int | None = None, max_amount: int | None = None,
+                         category: str | None = None, payment: str | None = None,
+                         source: app_commands.Choice[str] | None = None,
+                         status: app_commands.Choice[str] | None = None):
+        today = bot.today()
+        errors = []
+        start_s = end_s = None
+        if month and (start or end):
+            errors.append("年月と開始・終了は同時に指定できません。")
+        elif month:
+            ym = parse_month(month, today)
+            if not ym:
+                errors.append("年月の形式が正しくありません（例: 2026-11）。")
+            else:
+                p = stats.month_period(*ym)
+                start_s, end_s = p.args
+        else:
+            for label, value in (("開始", start), ("終了", end)):
+                if value:
+                    d = parse_date(value, today)
+                    if not d:
+                        errors.append(f"{label}日の形式が正しくありません。")
+                    elif label == "開始":
+                        start_s = d.isoformat()
+                    else:
+                        end_s = d.isoformat()
+        cid = None
+        if category:
+            cid = db.category_id(category)
+            if not cid:
+                errors.append(f"カテゴリ「{category}」はありません。")
+        pid, unset = None, False
+        if payment:
+            if payment.strip() in ("未設定", "なし"):
+                unset = True
+            else:
+                pid = db.find_payment_method(payment)
+                if not pid:
+                    errors.append(f"支払方法「{payment}」は未登録です。")
+        if errors:
+            await interaction.response.send_message("\n".join(errors), ephemeral=True)
+            return
+        res = db.search_entries(
+            keyword=keyword, start=start_s, end=end_s, min_total=min_amount, max_total=max_amount,
+            category_id=cid, payment_method_id=pid, payment_unset=unset,
+            source=source.value if source else None, status=status.value if status else None,
+            limit=25)
+        if not res["count"]:
+            await interaction.response.send_message("条件に合う登録はありません。", ephemeral=True)
+            return
+        shown = len(res["rows"])
+        title = f"🔎 検索結果 {res['count']}件" + (f"（新しい順に {shown}件を表示）" if shown < res["count"] else "")
+        em = discord.Embed(title=title, color=discord.Color.blurple(),
+                           description=diffing.clip_lines([entry_line(r) for r in res["rows"]], 4000))
+        em.add_field(name="合計（登録の合計額）", value=f"¥{res['total']:,}（{res['count']}件、未確定・返金を含む）",
+                     inline=False)
+        if res["category_total"] is not None:
+            em.add_field(name=f"うち「{category}」の品目の合計",
+                         value=f"¥{res['category_total']:,}（品目単位。登録の合計とは別）", inline=False)
+        em.set_footer(text="詳細は /show ID ／ 確定済みの修正は /edit ID")
+        await interaction.response.send_message(embed=em, ephemeral=True)
+
+    # ---- /edit ----
+    @tree.command(name="edit", description="登録を修正する（確定済みは差分確認＋監査ログ）")
+    @app_commands.rename(entry_id="id")
+    async def edit_cmd(interaction: discord.Interaction, entry_id: int):
+        content, em, view = edit_panel(bot, entry_id)
+        kwargs = {}
+        if em is not None:
+            kwargs["embed"] = em
+        if view is not None:
+            kwargs["view"] = view
+        await interaction.response.send_message(content, ephemeral=True, **kwargs)
+
+    # ---- /history ----
+    @tree.command(name="history", description="確定済みの登録の変更履歴（監査ログ）")
+    @app_commands.rename(entry_id="id")
+    async def history_cmd(interaction: discord.Interaction, entry_id: int):
+        rows = db.audit_log(entry_id, 10)
+        e = db.entry(entry_id)
+        if not rows:
+            text = f"#{entry_id} の変更履歴はありません。" if e else f"#{entry_id} は見つからず、変更履歴もありません。"
+            await interaction.response.send_message(
+                text + "（記録するのは、確定済みへの修正・再読み取り・削除・返金の登録です）", ephemeral=True)
+            return
+        state = "" if e else "（削除済み）"
+        em = discord.Embed(title=f"🕘 #{entry_id} の変更履歴{state}", color=discord.Color.blurple(),
+                           description=diffing.clip_lines(
+                               [diffing.audit_summary(r) for r in rows], 4000))
+        em.set_footer(text="新しい順に最大10件")
+        await interaction.response.send_message(embed=em, ephemeral=True)
+
+    # ---- /refund ----
+    async def refund_item_ac(interaction: discord.Interaction, current: str):
+        try:
+            eid = int(getattr(interaction.namespace, "id", None))
+        except (TypeError, ValueError):
+            return []
+        state = db.refund_state(eid)
+        if not state or state["entry"]["kind"] != "expense":
+            return []
+        out = []
+        for n, it in enumerate(state["items"], 1):
+            label = f"{n}. {it['name']} ¥{it['paid']:,}（返金できる残り ¥{it['remaining']:,}）"
+            if current and current.lower() not in label.lower():
+                continue
+            out.append(app_commands.Choice(name=label[:100], value=it["id"]))
+        return out[:25]
+
+    @tree.command(name="refund", description="返品・返金を登録する（返金日の月に差し引く）")
+    @app_commands.rename(entry_id="id", item="品目", amount="金額", day="日付", memo="メモ")
+    @app_commands.describe(entry_id="元の支出のID（確定済み）", item="省略すると全体に按分",
+                           amount="省略すると残り全額", day="お金が戻った日（省略で今日）",
+                           memo="返品理由など")
+    @app_commands.autocomplete(item=refund_item_ac)
+    async def refund_cmd(interaction: discord.Interaction, entry_id: int, item: int | None = None,
+                         amount: app_commands.Range[int, 1, 100_000_000] | None = None,
+                         day: str | None = None,
+                         memo: app_commands.Range[str, 1, 100] | None = None):
+        today = bot.today()
+        d = parse_date(day, today)
+        if not d:
+            await interaction.response.send_message("日付の形式が正しくありません。", ephemeral=True)
+            return
+        try:
+            rid = db.create_refund(entry_id, d, amount=amount, item_id=item, memo=memo, today=today)
+        except RefundError as ex:
+            await interaction.response.send_message(f"❌ {ex}", ephemeral=True)
+            return
+        await post_refund(interaction, bot, rid)
 
     # ---- /summary ----
     @tree.command(name="summary", description="月の集計とグラフ")

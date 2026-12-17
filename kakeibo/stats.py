@@ -1,6 +1,8 @@
 """集計クエリ。確定（confirmed）したデータだけを使う。
 
 手入力もレシートも items に入っているので、集計は入力元に関係なく items を見るだけでよい。
+返金は負の entry（kind='refund'、items.paid も負）なので、合計・カテゴリ別・予算・支払方法別は
+クエリを変えずに返金日の期間で相殺される。
 """
 from __future__ import annotations
 
@@ -50,8 +52,16 @@ def discount_total(db: DB, p: Period) -> int:
 
 
 def entry_count(db: DB, p: Period) -> int:
-    return db.q1("SELECT COUNT(*) AS n FROM entries e WHERE e.status='confirmed' AND e.date BETWEEN ? AND ?",
-                 p.args)["n"]
+    """支出の件数（返金は数えない）。"""
+    return db.q1("SELECT COUNT(*) AS n FROM entries e WHERE e.status='confirmed' AND e.kind='expense' "
+                 "AND e.date BETWEEN ? AND ?", p.args)["n"]
+
+
+def refund_summary(db: DB, p: Period) -> tuple[int, int]:
+    """期間中（返金日基準）の確定した返金の (合計額（正の数）, 件数)。"""
+    r = db.q1("SELECT COALESCE(-SUM(e.total),0) AS s, COUNT(*) AS n FROM entries e "
+              "WHERE e.status='confirmed' AND e.kind='refund' AND e.date BETWEEN ? AND ?", p.args)
+    return int(r["s"]), int(r["n"])
 
 
 def by_category(db: DB, p: Period) -> list[tuple[str, int]]:
@@ -95,7 +105,7 @@ def by_payment(db: DB, p: Period) -> list[tuple[str, int]]:
 def top_stores(db: DB, p: Period, limit: int = 5) -> list[tuple[str, int, int]]:
     rows = db.q(
         "SELECT CASE WHEN e.store='' THEN '（店名なし）' ELSE e.store END AS name, "
-        "SUM(e.total) AS s, COUNT(*) AS n FROM entries e "
+        "SUM(e.total) AS s, SUM(CASE WHEN e.kind='refund' THEN 0 ELSE 1 END) AS n FROM entries e "
         "WHERE e.status='confirmed' AND e.date BETWEEN ? AND ? GROUP BY name ORDER BY s DESC LIMIT ?",
         (*p.args, limit),
     )

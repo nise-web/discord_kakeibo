@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
@@ -10,6 +11,8 @@ from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
+
+from .processing import allocate
 
 INITIAL_CATEGORIES = [
     "食費", "外食", "日用品", "交通", "趣味・娯楽",
@@ -125,9 +128,102 @@ CREATE INDEX IF NOT EXISTS idx_subscription_charges_entry
     ON subscription_charges(entry_id);
 """
 
+# 追加だけのテーブル（デプロイA/B）。既存テーブルの作り直しはしない。
+AUDIT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS entry_audit (
+    id INTEGER PRIMARY KEY,
+    entry_id INTEGER NOT NULL,          -- 削除後も残すため外部キーにしない
+    action TEXT NOT NULL,               -- edit / reread / delete / refund_create
+    before_json TEXT,
+    after_json TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entry_audit_entry ON entry_audit(entry_id, id);
+CREATE TABLE IF NOT EXISTS reread_proposals (
+    id INTEGER PRIMARY KEY,
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    raw_text TEXT,
+    normalized_json TEXT NOT NULL,
+    base_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','discarded')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reread_proposals_entry ON reread_proposals(entry_id, status);
+CREATE TABLE IF NOT EXISTS entry_id_sequence (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_id INTEGER NOT NULL
+);
+"""
+
+# 再読み取りの提案の有効期限
+REREAD_TTL = timedelta(hours=24)
+
+ENTRY_FP_COLS = ("date", "store", "total", "payment_method_id", "points_used", "status",
+                 "kind", "refund_of")
+ITEM_FP_COLS = ("id", "position", "name", "quantity", "list_price", "discount", "paid",
+                "tax_rate", "category_id", "refund_of_item")
+DISCOUNT_FP_COLS = ("name", "amount", "item_id")
+ENTRY_SNAPSHOT_COLS = ("id", "date", "store", "total", "source", "payment_method_id",
+                       "points_used", "image_path", "image_hash", "status", "created_at",
+                       "confirmed_at", "kind", "refund_of")
+
+
+class EditError(Exception):
+    """変更を受け付けない（理由はメッセージに日本語で入れる）。"""
+
+
+class EditConflict(EditError):
+    """開いた後に内容・状態が変わった、または削除された。"""
+
+
+class RefundError(EditError):
+    """返金の条件を満たさない。"""
+
+
+class _Rollback(Exception):
+    """プレビュー用：書き込みを取り消すための内部例外。"""
+
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def norm_text(text: str | None) -> str:
+    """検索・照合用：NFKC＋小文字。"""
+    return unicodedata.normalize("NFKC", text or "").lower()
+
+
+def like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def snapshot_fingerprint(snap: dict | None) -> str | None:
+    """スナップショットのうち編集可能な部分の SHA-256（楽観ロック用）。"""
+    if snap is None:
+        return None
+    body = {
+        "entry": {k: snap["entry"].get(k) for k in ENTRY_FP_COLS},
+        "items": [[it.get(k) for k in ITEM_FP_COLS] for it in snap["items"]],
+        "discounts": [[d.get(k) for k in DISCOUNT_FP_COLS] for d in snap["discounts"]],
+    }
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _dump(obj: Any) -> str | None:
+    return None if obj is None else json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _parse_iso(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.astimezone()
 
 
 class DB:
@@ -137,13 +233,61 @@ class DB:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("kb_norm", 1, norm_text, deterministic=True)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
         self._migrate_entries_source()
         self._migrate_image_hash()
+        self._migrate_refund_columns()
         self.conn.executescript(SUBSCRIPTION_SCHEMA)
+        self.conn.executescript(AUDIT_SCHEMA)
+        self._init_entry_id_sequence()
         self._seed()
+
+    def _init_entry_id_sequence(self) -> None:
+        """削除済みIDを再利用しないよう、次に使うentry IDを保持する。"""
+        row = self.q1("SELECT next_id FROM entry_id_sequence WHERE id=1")
+        max_existing = self.q1(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM ("
+            "SELECT id FROM entries UNION ALL SELECT entry_id AS id FROM entry_audit)"
+        )["m"]
+        if row is None:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO entry_id_sequence(id, next_id) VALUES (1, ?)",
+                    (int(max_existing) + 1,))
+        elif int(row["next_id"]) <= int(max_existing):
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE entry_id_sequence SET next_id=? WHERE id=1",
+                    (int(max_existing) + 1,))
+
+    def _allocate_entry_id(self) -> int:
+        row = self.q1("SELECT next_id FROM entry_id_sequence WHERE id=1")
+        if row is None:  # 念のため（通常は初期化済み）
+            self._init_entry_id_sequence()
+            row = self.q1("SELECT next_id FROM entry_id_sequence WHERE id=1")
+        entry_id = int(row["next_id"])
+        self.conn.execute(
+            "UPDATE entry_id_sequence SET next_id=? WHERE id=1", (entry_id + 1,))
+        return entry_id
+
+    def _migrate_refund_columns(self) -> None:
+        """返金用の列を ADD COLUMN だけで足す（作り直しはしない。既存行は expense になる）。"""
+        cols = {r["name"] for r in self.q("PRAGMA table_info(entries)")}
+        if "kind" not in cols:
+            self.conn.execute(
+                "ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'expense' "
+                "CHECK (kind IN ('expense','refund'))")
+        if "refund_of" not in cols:
+            self.conn.execute("ALTER TABLE entries ADD COLUMN refund_of INTEGER REFERENCES entries(id)")
+        item_cols = {r["name"] for r in self.q("PRAGMA table_info(items)")}
+        if "refund_of_item" not in item_cols:
+            self.conn.execute("ALTER TABLE items ADD COLUMN refund_of_item INTEGER REFERENCES items(id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_refund_of ON entries(refund_of)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_items_refund_of_item ON items(refund_of_item)")
+        self.conn.commit()
 
     def _migrate_entries_source(self) -> None:
         """旧DBの entries.source に 'subscription' を追加する。
@@ -369,36 +513,48 @@ class DB:
         discounts の item_index は items のインデックス（None ならレシート全体）。
         """
         with self.conn:
-            cur = self.conn.execute(
-                "INSERT INTO entries(date, store, total, source, payment_method_id, points_used, "
-                "image_path, image_hash, ai_raw, status, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?)",
+            entry_id = self._insert_entry(entry)
+            self._insert_items(entry_id, items, discounts)
+        return entry_id
+
+    def _insert_entry(self, entry: dict) -> int:
+        """未確定の entry を1行挿入する（コミットしない）。"""
+        entry_id = self._allocate_entry_id()
+        self.conn.execute(
+            "INSERT INTO entries(id, date, store, total, source, payment_method_id, points_used, "
+            "image_path, image_hash, ai_raw, status, created_at, kind, refund_of) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?)",
+            (
+                entry_id, entry["date"], entry.get("store") or "", int(entry["total"]),
+                entry["source"], entry.get("payment_method_id"),
+                int(entry.get("points_used") or 0), entry.get("image_path"),
+                entry.get("image_hash"), entry.get("ai_raw"), now_iso(),
+                entry.get("kind") or "expense", entry.get("refund_of"),
+            ),
+        )
+        return entry_id
+
+    def _insert_items(self, entry_id: int, items: list[dict], discounts: list[dict]) -> list[int]:
+        """items / discounts を挿入する（コミットしない。呼び出し側のトランザクション内で使う）。"""
+        item_ids = []
+        for pos, it in enumerate(items):
+            c = self.conn.execute(
+                "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, "
+                "tax_rate, category_id, refund_of_item) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
-                    entry["date"], entry.get("store") or "", int(entry["total"]), entry["source"],
-                    entry.get("payment_method_id"), int(entry.get("points_used") or 0),
-                    entry.get("image_path"), entry.get("image_hash"), entry.get("ai_raw"), now_iso(),
+                    entry_id, pos, it["name"], int(it.get("quantity") or 1), int(it["list_price"]),
+                    int(it.get("discount") or 0), int(it["paid"]), int(it.get("tax_rate") or 10),
+                    it.get("category_id"), it.get("refund_of_item"),
                 ),
             )
-            entry_id = cur.lastrowid
-            item_ids = []
-            for pos, it in enumerate(items):
-                c = self.conn.execute(
-                    "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, "
-                    "tax_rate, category_id) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (
-                        entry_id, pos, it["name"], int(it.get("quantity") or 1), int(it["list_price"]),
-                        int(it.get("discount") or 0), int(it["paid"]), int(it.get("tax_rate") or 10),
-                        it.get("category_id"),
-                    ),
-                )
-                item_ids.append(c.lastrowid)
-            for d in discounts:
-                idx = d.get("item_index")
-                self.conn.execute(
-                    "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
-                    (entry_id, d["name"], int(d["amount"]), item_ids[idx] if idx is not None else None),
-                )
-        return entry_id
+            item_ids.append(c.lastrowid)
+        for d in discounts:
+            idx = d.get("item_index")
+            self.conn.execute(
+                "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
+                (entry_id, d["name"], int(d["amount"]), item_ids[idx] if idx is not None else None),
+            )
+        return item_ids
 
     def entry(self, entry_id: int) -> sqlite3.Row | None:
         return self.q1(
@@ -436,45 +592,68 @@ class DB:
     def update_item(self, item_id: int, name: str, quantity: int, list_price: int,
                     discount: int, category_id: int | None) -> None:
         with self.conn:
-            old = self.q1("SELECT discount FROM items WHERE id=?", (item_id,))
-            self.conn.execute(
-                "UPDATE items SET name=?, quantity=?, list_price=?, discount=?, paid=?, category_id=? WHERE id=?",
-                (name, quantity, list_price, discount, list_price - discount, category_id, item_id),
-            )
-            if old and old["discount"] != discount:
-                # 品目に付いた値引き行を修正後の値引きに置き換える（全体値引きの記録はそのまま）
-                rows = self.q("SELECT name FROM discounts WHERE item_id=? ORDER BY id", (item_id,))
-                label = rows[0]["name"] if rows else "値引き（修正）"
-                self.conn.execute("DELETE FROM discounts WHERE item_id=?", (item_id,))
-                if discount > 0:
-                    entry_id = self.q1("SELECT entry_id FROM items WHERE id=?", (item_id,))["entry_id"]
-                    self.conn.execute(
-                        "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
-                        (entry_id, label, discount, item_id),
-                    )
+            self._set_item(item_id, name, quantity, list_price, discount, category_id)
+
+    def _set_item(self, item_id: int, name: str, quantity: int, list_price: int,
+                  discount: int, category_id: int | None) -> None:
+        """品目を書き換える（コミットしない）。"""
+        old = self.q1("SELECT discount FROM items WHERE id=?", (item_id,))
+        self.conn.execute(
+            "UPDATE items SET name=?, quantity=?, list_price=?, discount=?, paid=?, category_id=? WHERE id=?",
+            (name, quantity, list_price, discount, list_price - discount, category_id, item_id),
+        )
+        if old and old["discount"] != discount:
+            # 品目に付いた値引き行を修正後の値引きに置き換える（全体値引きの記録はそのまま）
+            rows = self.q("SELECT name FROM discounts WHERE item_id=? ORDER BY id", (item_id,))
+            label = rows[0]["name"] if rows else "値引き（修正）"
+            self.conn.execute("DELETE FROM discounts WHERE item_id=?", (item_id,))
+            if discount > 0:
+                entry_id = self.q1("SELECT entry_id FROM items WHERE id=?", (item_id,))["entry_id"]
+                self.conn.execute(
+                    "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
+                    (entry_id, label, discount, item_id),
+                )
 
     def add_item(self, entry_id: int, name: str, quantity: int, list_price: int,
                  discount: int, category_id: int | None, tax_rate: int = 10) -> int:
         with self.conn:
-            pos = self.q1("SELECT COALESCE(MAX(position), -1)+1 AS p FROM items WHERE entry_id=?", (entry_id,))["p"]
-            cur = self.conn.execute(
-                "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, tax_rate, "
-                "category_id) VALUES (?,?,?,?,?,?,?,?,?)",
-                (entry_id, pos, name, quantity, list_price, discount, list_price - discount, tax_rate, category_id),
+            return self._add_item(entry_id, name, quantity, list_price, discount, category_id, tax_rate)
+
+    def _add_item(self, entry_id: int, name: str, quantity: int, list_price: int,
+                  discount: int, category_id: int | None, tax_rate: int = 10) -> int:
+        pos = self.q1("SELECT COALESCE(MAX(position), -1)+1 AS p FROM items WHERE entry_id=?", (entry_id,))["p"]
+        cur = self.conn.execute(
+            "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, tax_rate, "
+            "category_id) VALUES (?,?,?,?,?,?,?,?,?)",
+            (entry_id, pos, name, quantity, list_price, discount, list_price - discount, tax_rate, category_id),
+        )
+        if discount > 0:
+            self.conn.execute(
+                "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
+                (entry_id, "値引き（手入力）", discount, cur.lastrowid),
             )
-            if discount > 0:
-                self.conn.execute(
-                    "INSERT INTO discounts(entry_id, name, amount, item_id) VALUES (?,?,?,?)",
-                    (entry_id, "値引き（手入力）", discount, cur.lastrowid),
-                )
         return cur.lastrowid
 
     def delete_item(self, item_id: int) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM items WHERE id=?", (item_id,))
 
-    def delete_entry(self, entry_id: int) -> None:
+    def delete_entry(self, entry_id: int, note: str | None = None) -> None:
+        """登録を消す。確定済みなら削除前の内容を監査ログに残す。
+
+        返金が付いている元の支出は消せない（先に返金を消す）。
+        """
         with self.conn:
+            e = self.entry(entry_id)
+            if e is None:
+                return
+            refunds = self.refunds_of(entry_id)
+            if refunds:
+                ids = "、".join(f"#{r['id']}" for r in refunds)
+                raise RefundError(
+                    f"#{entry_id} には返金（{ids}）が付いているため削除できません。先に返金を削除してください。")
+            if e["status"] == "confirmed":
+                self._audit(entry_id, "delete", self.snapshot_entry(entry_id), None, note)
             # サブスクの確認待ちを手で消した場合は、その回の請求なしとして閉じる。
             # 確定済みの請求履歴は、支出だけ消えても履歴として残す。
             self.conn.execute(
@@ -486,10 +665,22 @@ class DB:
             )
             self.conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
 
+    def confirm_entry(self, entry_id: int) -> bool:
+        """未確定の通常の支出を確定する。二重押しや返金では False。"""
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE entries SET status='confirmed', confirmed_at=? "
+                "WHERE id=? AND status='pending' AND kind='expense'",
+                (now_iso(), entry_id),
+            )
+        return cur.rowcount > 0
+
     def recent_entries(self, limit: int) -> list[sqlite3.Row]:
         return self.q(
             "SELECT e.*, p.name AS payment_name, "
-            "(SELECT COUNT(*) FROM items i WHERE i.entry_id=e.id) AS n_items "
+            "(SELECT COUNT(*) FROM items i WHERE i.entry_id=e.id) AS n_items, "
+            "(SELECT COALESCE(-SUM(r.total),0) FROM entries r "
+            " WHERE r.refund_of=e.id AND r.status='confirmed') AS refunded "
             "FROM entries e LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
             "ORDER BY e.date DESC, e.id DESC LIMIT ?",
             (limit,),
@@ -551,7 +742,8 @@ class DB:
         相手候補には含める。
         """
         entry = self.entry(entry_id)
-        if not entry or entry["source"] == "subscription":
+        # 返金は重複判定の対象にも相手にもしない
+        if not entry or entry["source"] == "subscription" or entry["kind"] == "refund":
             return []
         try:
             entry_date = date.fromisoformat(entry["date"])
@@ -584,6 +776,8 @@ class DB:
         own_items = self._item_signature(entry_id)
         candidates: list[dict] = []
         for r in rows:
+            if r["kind"] == "refund":
+                continue
             same_image = bool(entry["image_hash"] and r["image_hash"] == entry["image_hash"])
             same_date = r["date"] == entry["date"]
             same_total = int(r["total"]) == int(entry["total"])
@@ -764,12 +958,13 @@ class DB:
             raise KeyError(f"subscription {subscription_id} not found")
         amount = int(sub["amount"])
         with self.conn:
-            cur = self.conn.execute(
-                "INSERT INTO entries(date, store, total, source, payment_method_id, points_used, "
-                "status, created_at) VALUES (?,?,?,?,?,0,'pending',?)",
-                (billing, sub["name"], amount, "subscription", sub["payment_method_id"], now_iso()),
+            entry_id = self._allocate_entry_id()
+            self.conn.execute(
+                "INSERT INTO entries(id, date, store, total, source, payment_method_id, points_used, "
+                "status, created_at) VALUES (?,?,?,?,?,?,0,'pending',?)",
+                (entry_id, billing, sub["name"], amount, "subscription",
+                 sub["payment_method_id"], now_iso()),
             )
-            entry_id = int(cur.lastrowid)
             self.conn.execute(
                 "INSERT INTO items(entry_id, position, name, quantity, list_price, discount, paid, "
                 "tax_rate, category_id) VALUES (?,0,?,1,?,0,?,10,?)",
@@ -861,3 +1056,591 @@ class DB:
                 (kind, target, now_iso()),
             )
         return cur.rowcount > 0
+
+    def notified_targets(self, kind: str) -> set[str]:
+        return {r["target"] for r in self.q("SELECT target FROM notification_log WHERE kind=?", (kind,))}
+
+    @staticmethod
+    def pair_key(a: int, b: int) -> str:
+        return f"{min(a, b)}:{max(a, b)}"
+
+    def mark_not_duplicate(self, entry_id: int, other_ids: Iterable[int]) -> int:
+        """「重複ではない」と判断したペアを記録する（/check で再表示しない）。"""
+        n = 0
+        for other in other_ids:
+            if other != entry_id and self.log_notification("dup_ok", self.pair_key(entry_id, other)):
+                n += 1
+        return n
+
+    # ---- AI の呼び出し回数（太平洋時間の日付ごと） ----
+    def ai_call_count(self, day: str) -> int:
+        v = self.get_setting(f"ai_calls:{day}")
+        try:
+            return int(v) if v else 0
+        except ValueError:
+            return 0
+
+    def record_ai_call(self, day: str) -> int:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, '1') "
+                "ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(value,'0') AS INTEGER)+1",
+                (f"ai_calls:{day}",),
+            )
+        return self.ai_call_count(day)
+
+    # ---- スナップショット・監査ログ ----
+    def snapshot_entry(self, entry_id: int) -> dict | None:
+        """entry＋items＋discounts の写し（監査ログ・楽観ロック用）。ai_raw は大きいので含めない。"""
+        e = self.entry(entry_id)
+        if e is None:
+            return None
+        keys = e.keys()
+        entry = {k: e[k] for k in ENTRY_SNAPSHOT_COLS if k in keys}
+        entry["payment_name"] = e["payment_name"]
+        items = []
+        for r in self.items(entry_id):
+            rk = r.keys()
+            d = {k: r[k] for k in ITEM_FP_COLS if k in rk}
+            d["category"] = r["category"]
+            items.append(d)
+        discounts = [{"id": d["id"], "name": d["name"], "amount": d["amount"], "item_id": d["item_id"]}
+                     for d in self.discounts(entry_id)]
+        return {"entry": entry, "items": items, "discounts": discounts}
+
+    def entry_fingerprint(self, entry_id: int) -> str | None:
+        return snapshot_fingerprint(self.snapshot_entry(entry_id))
+
+    def _audit(self, entry_id: int, action: str, before: dict | None, after: dict | None,
+               note: str | None = None) -> None:
+        """監査ログを1行書く（コミットしない。変更と同じトランザクションで呼ぶ）。"""
+        self.conn.execute(
+            "INSERT INTO entry_audit(entry_id, action, before_json, after_json, note, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (entry_id, action, _dump(before), _dump(after), note, now_iso()),
+        )
+
+    def audit_log(self, entry_id: int, limit: int = 10) -> list[sqlite3.Row]:
+        return self.q(
+            "SELECT * FROM entry_audit WHERE entry_id=? ORDER BY id DESC LIMIT ?", (entry_id, limit))
+
+    # ---- 確定済みの修正（差分確認＋監査ログ） ----
+    SUBSCRIPTION_EDIT_MSG = (
+        "サブスク由来の登録は、店名・支払方法・カテゴリだけ直せます（金額・日付は請求履歴との整合のため変更不可）。"
+        "直す場合は /delete で消して /add で入れ直してください。")
+
+    @staticmethod
+    def _check_item_values(name: str, quantity: int, list_price: int, discount: int) -> None:
+        if not (name or "").strip():
+            raise EditError("品名を入力してください。")
+        if list_price < 0:
+            raise EditError("定価は0以上にしてください。")
+        if quantity < 1:
+            raise EditError("数量は1以上にしてください。")
+        if discount < 0 or discount > list_price:
+            raise EditError("値引きは0以上、定価以下にしてください。")
+
+    def _apply_op(self, e: sqlite3.Row, op: dict) -> None:
+        """変更を1つ適用する（コミットしない）。受け付けられなければ EditError。"""
+        kind = op.get("op")
+        eid = e["id"]
+        if e["kind"] == "refund":
+            if kind != "refund_update":
+                raise EditError("返金の登録は「返金を修正」からだけ直せます（符号の取り違えを防ぐため）。")
+            self._apply_refund_update(e, op)
+            return
+        if kind == "refund_update":
+            raise EditError("返金ではない登録です。")
+        sub = e["source"] == "subscription"
+        items = self.items(eid)
+        state = self.refund_state(eid)
+        assert state is not None
+        refunded_items = {i["id"]: i["refunded"] for i in state["items"]}
+        refunds = state["refunds"]
+
+        if kind == "basic":
+            store = (op.get("store") or "").strip()
+            d = str(op["date"])
+            total = int(op["total"])
+            points = int(op.get("points_used") or 0)
+            try:
+                date.fromisoformat(d)
+            except ValueError:
+                raise EditError("日付の形式が正しくありません。") from None
+            if sub and (d != e["date"] or total != int(e["total"]) or points != int(e["points_used"])):
+                raise EditError(self.SUBSCRIPTION_EDIT_MSG)
+            if total < 0:
+                raise EditError("合計は0以上にしてください。")
+            if points < 0:
+                raise EditError("ポイント利用額は0以上にしてください。")
+            if refunds:
+                if total < state["refunded_total"]:
+                    raise EditError(f"返金済み（¥{state['refunded_total']:,}）より小さい合計にはできません。")
+                first = min(r["date"] for r in refunds)
+                if d > first:
+                    raise EditError(f"返金日（{first}）より後の日付にはできません。")
+            self.conn.execute(
+                "UPDATE entries SET store=?, date=?, total=?, points_used=?, payment_method_id=? WHERE id=?",
+                (store, d, total, points, op.get("payment_method_id"), eid),
+            )
+        elif kind == "item_update":
+            it = next((i for i in items if i["id"] == op["item_id"]), None)
+            if it is None:
+                raise EditConflict("この品目は削除されています。開き直してください。")
+            name = (op.get("name") or "").strip()
+            qty, price, disc = int(op["quantity"]), int(op["list_price"]), int(op["discount"])
+            cid = op.get("category_id")
+            self._check_item_values(name, qty, price, disc)
+            if sub and (name != it["name"] or qty != it["quantity"] or price != it["list_price"]
+                        or disc != it["discount"]):
+                raise EditError(self.SUBSCRIPTION_EDIT_MSG)
+            refunded = refunded_items.get(it["id"], 0)
+            if refunded and price - disc < refunded:
+                raise EditError(
+                    f"「{it['name']}」は ¥{refunded:,} 返金済みなので、支払額をそれより小さくできません。")
+            self._set_item(it["id"], name, qty, price, disc, cid)
+            if refunded and cid != it["category_id"]:
+                # 返金の品目も元の品目のカテゴリに合わせる（カテゴリ別の相殺を保つ）
+                self.conn.execute("UPDATE items SET category_id=? WHERE refund_of_item=?", (cid, it["id"]))
+        elif kind == "item_add":
+            if sub:
+                raise EditError(self.SUBSCRIPTION_EDIT_MSG)
+            name = (op.get("name") or "").strip()
+            qty, price, disc = int(op["quantity"]), int(op["list_price"]), int(op["discount"])
+            self._check_item_values(name, qty, price, disc)
+            self._add_item(eid, name, qty, price, disc, op.get("category_id"))
+        elif kind == "item_delete":
+            if sub:
+                raise EditError(self.SUBSCRIPTION_EDIT_MSG)
+            it = next((i for i in items if i["id"] == op["item_id"]), None)
+            if it is None:
+                raise EditConflict("この品目は既に削除されています。")
+            if len(items) <= 1:
+                raise EditError("最後の品目は削除できません（品目0件は禁止）。登録ごと消すときは /delete を使ってください。")
+            if refunded_items.get(it["id"]):
+                raise EditError("返金が付いている品目は削除できません。")
+            self.conn.execute("DELETE FROM items WHERE id=?", (it["id"],))
+        else:
+            raise EditError("不明な変更です。")
+
+    def _apply_refund_update(self, e: sqlite3.Row, op: dict) -> None:
+        d = str(op["date"])
+        amount = int(op["amount"])
+        today = op.get("today")
+        state = self.refund_state(e["refund_of"], exclude_refund_id=e["id"]) if e["refund_of"] else None
+        if state is None:
+            raise EditError("元の支出が見つかりません。")
+        o = state["entry"]
+        self._check_refund_date(d, o["date"], today)
+        ritems = self.items(e["id"])
+        per = {i["id"]: i for i in state["items"]}
+        caps = [per[r["refund_of_item"]]["remaining"] if r["refund_of_item"] in per else 0 for r in ritems]
+        cap_total = min(max(0, int(o["total"]) - state["refunded_total"]), sum(caps))
+        if amount < 1:
+            raise EditError("返金額は1円以上にしてください。")
+        if amount > cap_total:
+            raise EditError(f"返金額が返金できる残り（¥{cap_total:,}）を超えています。")
+        for r, share in zip(ritems, allocate(amount, caps)):
+            if share > 0:
+                self.conn.execute(
+                    "UPDATE items SET list_price=?, discount=0, paid=? WHERE id=?", (-share, -share, r["id"]))
+            else:
+                self.conn.execute("DELETE FROM items WHERE id=?", (r["id"],))
+        self.conn.execute("UPDATE entries SET date=?, total=? WHERE id=?", (d, -amount, e["id"]))
+
+    def _edit_core(self, entry_id: int, op: dict, expected_fp: str | None):
+        e = self.entry(entry_id)
+        if e is None:
+            raise EditConflict(f"#{entry_id} は削除されています。")
+        if e["status"] != "confirmed":
+            raise EditConflict(f"#{entry_id} は確定済みではありません。未確定の修正は確認画面のボタンから行ってください。")
+        before = self.snapshot_entry(entry_id)
+        if expected_fp is not None and snapshot_fingerprint(before) != expected_fp:
+            raise EditConflict("開いた後に内容が変わりました。もう一度 /edit から開き直してください。")
+        rel_before = {r["id"]: self.snapshot_entry(r["id"]) for r in self.refunds_of(entry_id)}
+        self._apply_op(e, op)
+        after = self.snapshot_entry(entry_id)
+        if snapshot_fingerprint(after) == snapshot_fingerprint(before):
+            raise EditError("変更点がありません。")
+        changes = []
+        for rid, b in rel_before.items():
+            a = self.snapshot_entry(rid)
+            if snapshot_fingerprint(a) != snapshot_fingerprint(b):
+                changes.append((rid, b, a))
+        return before, after, changes
+
+    def preview_edit(self, entry_id: int, op: dict, expected_fp: str | None) -> tuple[dict, dict]:
+        """確定済みへの変更を試しに当てて (変更前, 変更後) を返す。DBは変えない。"""
+        out: dict[str, tuple[dict, dict]] = {}
+        try:
+            with self.conn:
+                before, after, _ = self._edit_core(entry_id, op, expected_fp)
+                out["v"] = (before, after)
+                raise _Rollback
+        except _Rollback:
+            pass
+        return out["v"]
+
+    def edit_confirmed_entry(self, entry_id: int, op: dict, expected_fp: str | None,
+                             note: str | None = None) -> tuple[dict, dict]:
+        """確定のまま修正する。状態・指紋の再確認、適用、監査ログを1トランザクションで行う。"""
+        with self.conn:
+            before, after, changes = self._edit_core(entry_id, op, expected_fp)
+            self._audit(entry_id, "edit", before, after, note)
+            for rid, b, a in changes:
+                self._audit(rid, "edit", b, a, f"元の #{entry_id} の修正に追従")
+        return before, after
+
+    # ---- 返金 ----
+    def refunds_of(self, entry_id: int) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM entries WHERE refund_of=? ORDER BY date, id", (entry_id,))
+
+    @staticmethod
+    def refund_memo(row: sqlite3.Row | dict | None) -> str | None:
+        """返金のメモ（返金 entry の ai_raw に JSON で入れている）。"""
+        if row is None or row["kind"] != "refund" or not row["ai_raw"]:
+            return None
+        try:
+            return json.loads(row["ai_raw"]).get("refund_memo") or None
+        except (ValueError, AttributeError):
+            return None
+
+    def refund_state(self, entry_id: int, exclude_refund_id: int | None = None) -> dict | None:
+        """元の支出の返金状況。返金は未確定も含めて数える（二重返金の防止）。"""
+        e = self.entry(entry_id)
+        if e is None:
+            return None
+        refunds = [r for r in self.refunds_of(entry_id) if r["id"] != exclude_refund_id]
+        refunded_total = -sum(int(r["total"]) for r in refunds)
+        confirmed_refunded = -sum(int(r["total"]) for r in refunds if r["status"] == "confirmed")
+        per_item: dict[int, int] = {}
+        if refunds:
+            marks = ",".join("?" * len(refunds))
+            for r in self.q(f"SELECT refund_of_item, paid FROM items WHERE entry_id IN ({marks})",
+                            [r["id"] for r in refunds]):
+                if r["refund_of_item"] is not None:
+                    per_item[r["refund_of_item"]] = per_item.get(r["refund_of_item"], 0) - int(r["paid"])
+        items = []
+        for it in self.items(entry_id):
+            refunded = per_item.get(it["id"], 0)
+            items.append({"id": it["id"], "name": it["name"], "paid": int(it["paid"]),
+                          "category_id": it["category_id"], "tax_rate": it["tax_rate"],
+                          "refunded": refunded, "remaining": max(0, int(it["paid"]) - refunded)})
+        remaining = max(0, min(int(e["total"]) - refunded_total, sum(i["remaining"] for i in items)))
+        return {"entry": e, "refunds": refunds, "refunded_total": refunded_total,
+                "confirmed_refunded": confirmed_refunded, "items": items, "remaining": remaining}
+
+    @staticmethod
+    def _check_refund_date(d: str, original_date: str, today: date | None) -> None:
+        try:
+            dd = date.fromisoformat(d)
+        except ValueError:
+            raise RefundError("返金日の形式が正しくありません。") from None
+        if d < original_date:
+            raise RefundError(f"返金日は元の日付（{original_date}）より前にできません。")
+        if today is not None and dd > today:
+            raise RefundError("返金日が未来になっています。")
+
+    def plan_refund(self, original_id: int, refund_date: date | str, amount: int | None = None,
+                    item_id: int | None = None, today: date | None = None,
+                    exclude_refund_id: int | None = None) -> dict:
+        """返金額と品目ごとの配分を決める（書き込まない）。条件を満たさなければ RefundError。"""
+        state = self.refund_state(original_id, exclude_refund_id)
+        if state is None:
+            raise RefundError(f"#{original_id} は見つかりません。")
+        e = state["entry"]
+        if e["kind"] != "expense":
+            raise RefundError("返金の返金はできません。元の支出のIDを指定してください。")
+        if e["status"] != "confirmed":
+            raise RefundError("元の支出が未確定です。請求されていないなら確認画面の「破棄」で消してください。")
+        d = self._date_text(refund_date) or ""
+        self._check_refund_date(d, e["date"], today)
+        entry_left = max(0, int(e["total"]) - state["refunded_total"])
+        if item_id is not None:
+            target = next((i for i in state["items"] if i["id"] == item_id), None)
+            if target is None:
+                raise RefundError("指定した品目はこの支出にありません。")
+            cap = min(target["remaining"], entry_left)
+            if cap <= 0:
+                raise RefundError(f"「{target['name']}」はすでに全額返金済みです。")
+        else:
+            target = None
+            cap = state["remaining"]
+            if cap <= 0:
+                raise RefundError("すでに全額返金済みです（未確定の返金も含む）。")
+        amt = cap if amount is None else int(amount)
+        if amt < 1:
+            raise RefundError("返金額は1円以上にしてください。")
+        if amt > cap:
+            raise RefundError(f"返金額が返金できる残り（¥{cap:,}）を超えています。")
+        if target is not None:
+            shares = [(target, amt)]
+        else:
+            # 品目ごとの残り返金可能額に比例して配分する（合計は必ず amt）
+            shares = list(zip(state["items"], allocate(amt, [i["remaining"] for i in state["items"]])))
+        return {"entry": e, "date": d, "amount": amt,
+                "shares": [(it, s) for it, s in shares if s > 0]}
+
+    def create_refund(self, original_id: int, refund_date: date | str, amount: int | None = None,
+                      item_id: int | None = None, memo: str | None = None,
+                      today: date | None = None) -> int:
+        """未確定の返金 entry（合計・品目とも負）を作る。登録するまで集計には入らない。"""
+        with self.conn:
+            plan = self.plan_refund(original_id, refund_date, amount, item_id, today)
+            e = plan["entry"]
+            memo = (memo or "").strip() or None
+            rid = self._insert_entry({
+                "date": plan["date"], "store": e["store"], "total": -plan["amount"],
+                "source": "manual", "payment_method_id": e["payment_method_id"], "points_used": 0,
+                "kind": "refund", "refund_of": original_id,
+                "ai_raw": json.dumps({"refund_memo": memo}, ensure_ascii=False) if memo else None,
+            })
+            self._insert_items(rid, [
+                {"name": it["name"], "quantity": 1, "list_price": -share, "discount": 0,
+                 "paid": -share, "tax_rate": it["tax_rate"], "category_id": it["category_id"],
+                 "refund_of_item": it["id"]}
+                for it, share in plan["shares"]
+            ], [])
+        return rid
+
+    def confirm_refund(self, refund_id: int) -> bool:
+        """返金を登録する。元の残りを再確認し、元の支出の監査ログに残す。二重押しは False。"""
+        with self.conn:
+            r = self.entry(refund_id)
+            if r is None or r["kind"] != "refund" or r["status"] != "pending":
+                return False
+            orig_id = r["refund_of"]
+            state = self.refund_state(orig_id, exclude_refund_id=refund_id) if orig_id else None
+            if state is None:
+                raise RefundError("元の支出が見つかりません。")
+            e = state["entry"]
+            if e["status"] != "confirmed" or e["kind"] != "expense":
+                raise RefundError("元の支出が確定済みの支出ではありません。")
+            amount = -int(r["total"])
+            entry_left = max(0, int(e["total"]) - state["refunded_total"])
+            if amount < 1 or amount > entry_left:
+                raise RefundError(f"返金額が元の支出の残り（¥{entry_left:,}）を超えています。")
+            per = {i["id"]: i for i in state["items"]}
+            for it in self.items(refund_id):
+                t = per.get(it["refund_of_item"])
+                if t is None or -int(it["paid"]) > t["remaining"]:
+                    raise RefundError("品目ごとの返金額が元の品目の残りを超えています。")
+            cur = self.conn.execute(
+                "UPDATE entries SET status='confirmed', confirmed_at=? WHERE id=? AND status='pending'",
+                (now_iso(), refund_id))
+            if cur.rowcount == 0:
+                return False
+            memo = self.refund_memo(r)
+            note = f"返金 #{refund_id} ¥{amount:,}" + (f"（{memo}）" if memo else "")
+            self._audit(orig_id, "refund_create", None, self.snapshot_entry(refund_id), note)
+        return True
+
+    # ---- 再読み取りの提案 ----
+    def create_reread_proposal(self, entry_id: int, raw_text: str | None, payload: dict,
+                               base_fingerprint: str) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO reread_proposals(entry_id, raw_text, normalized_json, base_fingerprint, "
+                "status, created_at) VALUES (?,?,?,?, 'pending', ?)",
+                (entry_id, raw_text, json.dumps(payload, ensure_ascii=False), base_fingerprint, now_iso()),
+            )
+        return int(cur.lastrowid)
+
+    def reread_proposal(self, proposal_id: int) -> sqlite3.Row | None:
+        return self.q1("SELECT * FROM reread_proposals WHERE id=?", (proposal_id,))
+
+    def discard_reread(self, proposal_id: int) -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE reread_proposals SET status='discarded', resolved_at=? WHERE id=? AND status='pending'",
+                (now_iso(), proposal_id))
+        return cur.rowcount > 0
+
+    def expire_reread_proposals(self, now: datetime | None = None) -> int:
+        """24時間を過ぎた未処理の提案を破棄扱いにする（定期処理から呼ぶ）。"""
+        now = now or datetime.now().astimezone()
+        expired = []
+        for r in self.q("SELECT id, created_at FROM reread_proposals WHERE status='pending'"):
+            created = _parse_iso(r["created_at"])
+            if created is None or now - created > REREAD_TTL:
+                expired.append((now_iso(), r["id"]))
+        if expired:
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE reread_proposals SET status='discarded', resolved_at=? WHERE id=? AND status='pending'",
+                    expired)
+        return len(expired)
+
+    def _reread_carryover(self, e: sqlite3.Row, payload: dict) -> tuple[int | None, list[dict]]:
+        """置き換え時の引き継ぎ：(支払方法ID, カテゴリを引き継いだ品目)。
+
+        支払方法は今の値があれば残し、NULL のときだけ読み取り値で埋める。
+        正規化した品名が今の品目と一致すれば、今のカテゴリを引き継ぐ（手で直したカテゴリを守る）。
+        """
+        cats: dict[str, int] = {}
+        for it in self.items(e["id"]):
+            if it["category_id"] is not None:
+                cats.setdefault(self._normalize_for_duplicate(it["name"]), it["category_id"])
+        new_items = []
+        for it in payload["items"]:
+            key = self._normalize_for_duplicate(it["name"])
+            new_items.append({**it, "category_id": cats.get(key, it.get("category_id"))})
+        pid = e["payment_method_id"] if e["payment_method_id"] is not None \
+            else payload["entry"].get("payment_method_id")
+        return pid, new_items
+
+    def reread_preview(self, proposal_id: int) -> tuple[dict, dict, dict] | None:
+        """(今のスナップショット, 置き換え後の見込み, 提案の中身) を返す。DBは変えない。"""
+        p = self.reread_proposal(proposal_id)
+        if p is None:
+            return None
+        e = self.entry(p["entry_id"])
+        if e is None:
+            return None
+        payload = json.loads(p["normalized_json"])
+        before = self.snapshot_entry(e["id"])
+        pid, new_items = self._reread_carryover(e, payload)
+        cat_names = {r["id"]: r["name"] for r in self.categories()}
+        pay = self.q1("SELECT name FROM payment_methods WHERE id=?", (pid,)) if pid else None
+        ne = payload["entry"]
+        after = {
+            "entry": {**before["entry"], "date": ne["date"], "store": ne.get("store") or "",
+                      "total": int(ne["total"]), "points_used": int(ne.get("points_used") or 0),
+                      "payment_method_id": pid, "payment_name": pay["name"] if pay else None},
+            "items": [{**it, "category": cat_names.get(it.get("category_id"))} for it in new_items],
+            "discounts": payload.get("discounts") or [],
+        }
+        return before, after, payload
+
+    def apply_reread(self, proposal_id: int, now: datetime | None = None) -> dict:
+        """提案どおりに品目・値引き・基本情報を置き換える。
+
+        指紋が提案作成時と違う・状態が変わった・処理済み・期限切れなら EditConflict。
+        支払方法は今の値があれば残し、正規化した品名が一致する品目は今のカテゴリを引き継ぐ。
+        確定済みなら監査ログに前後を残す。entry_id と画像は変わらない。
+        """
+        now = now or datetime.now().astimezone()
+        p = self.reread_proposal(proposal_id)
+        if p is None:
+            raise EditConflict("この読み直し結果は見つかりません。")
+        if p["status"] != "pending":
+            raise EditConflict("この読み直し結果は処理済みです（二重押し）。")
+        created = _parse_iso(p["created_at"])
+        if created is None or now - created > REREAD_TTL:
+            self.discard_reread(proposal_id)
+            raise EditConflict("読み直し結果の有効期限（24時間）が切れました。もう一度読み直してください。")
+        with self.conn:
+            p = self.reread_proposal(proposal_id)
+            if p is None or p["status"] != "pending":
+                raise EditConflict("この読み直し結果は処理済みです（二重押し）。")
+            eid = p["entry_id"]
+            e = self.entry(eid)
+            if e is None:
+                raise EditConflict("この登録は削除されています。")
+            if e["kind"] != "expense":
+                raise EditConflict("返金の登録は再読み取りできません。")
+            if self.refunds_of(eid):
+                raise EditConflict("返金が付いている支出は再読み取りで置き換えられません。")
+            before = self.snapshot_entry(eid)
+            if snapshot_fingerprint(before) != p["base_fingerprint"]:
+                raise EditConflict("読み直した後に内容・状態が変わりました。もう一度読み直してください。")
+            payload = json.loads(p["normalized_json"])
+            new_entry = payload["entry"]
+            pid, new_items = self._reread_carryover(e, payload)
+            self.conn.execute("DELETE FROM discounts WHERE entry_id=?", (eid,))
+            self.conn.execute("DELETE FROM items WHERE entry_id=?", (eid,))
+            self._insert_items(eid, new_items, payload.get("discounts") or [])
+            self.conn.execute(
+                "UPDATE entries SET date=?, store=?, total=?, points_used=?, payment_method_id=?, ai_raw=? "
+                "WHERE id=?",
+                (new_entry["date"], new_entry.get("store") or "", int(new_entry["total"]),
+                 int(new_entry.get("points_used") or 0), pid, p["raw_text"], eid),
+            )
+            ts = now_iso()
+            self.conn.execute(
+                "UPDATE reread_proposals SET status='applied', resolved_at=? WHERE id=?", (ts, proposal_id))
+            self.conn.execute(
+                "UPDATE reread_proposals SET status='discarded', resolved_at=? "
+                "WHERE entry_id=? AND status='pending' AND id != ?", (ts, eid, proposal_id))
+            after = self.snapshot_entry(eid)
+            if e["status"] == "confirmed":
+                self._audit(eid, "reread", before, after, f"再読み取り #{proposal_id} を適用")
+        return {"entry_id": eid, "status": e["status"], "before": before, "after": after}
+
+    # ---- 検索 ----
+    def search_entries(self, *, keyword: str | None = None, start: str | None = None,
+                       end: str | None = None, min_total: int | None = None,
+                       max_total: int | None = None, category_id: int | None = None,
+                       payment_method_id: int | None = None, payment_unset: bool = False,
+                       source: str | None = None, status: str | None = None,
+                       limit: int = 25) -> dict:
+        """条件に合う登録を新しい順に返す。件数・合計は limit で切る前の全件で数える。"""
+        where: list[str] = []
+        params: list[Any] = []
+        if start:
+            where.append("e.date >= ?")
+            params.append(start)
+        if end:
+            where.append("e.date <= ?")
+            params.append(end)
+        if min_total is not None:
+            where.append("e.total >= ?")
+            params.append(int(min_total))
+        if max_total is not None:
+            where.append("e.total <= ?")
+            params.append(int(max_total))
+        if payment_unset:
+            where.append("e.payment_method_id IS NULL")
+        elif payment_method_id is not None:
+            where.append("e.payment_method_id = ?")
+            params.append(payment_method_id)
+        if source:
+            where.append("e.source = ?")
+            params.append(source)
+        if status:
+            where.append("e.status = ?")
+            params.append(status)
+        if category_id is not None:
+            where.append("EXISTS (SELECT 1 FROM items ci WHERE ci.entry_id=e.id AND ci.category_id=?)")
+            params.append(category_id)
+        kw = norm_text(keyword).strip() if keyword else ""
+        if kw:
+            pat = f"%{like_escape(kw)}%"
+            where.append(
+                "(kb_norm(e.store) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM items ki "
+                "WHERE ki.entry_id=e.id AND kb_norm(ki.name) LIKE ? ESCAPE '\\'))")
+            params += [pat, pat]
+        sql = (
+            "SELECT e.*, p.name AS payment_name, "
+            "(SELECT COALESCE(-SUM(r.total),0) FROM entries r "
+            " WHERE r.refund_of=e.id AND r.status='confirmed') AS refunded "
+            "FROM entries e LEFT JOIN payment_methods p ON p.id=e.payment_method_id "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "ORDER BY e.date DESC, e.id DESC"
+        )
+        rows = self.q(sql, params)
+        if kw:
+            # LIKE の結果を Python 側でも同じ正規化で確かめる
+            names = self._item_names([r["id"] for r in rows])
+            rows = [r for r in rows
+                    if kw in norm_text(r["store"]) or any(kw in norm_text(n) for n in names.get(r["id"], []))]
+        category_total = None
+        if category_id is not None:
+            category_total = 0
+            ids = [r["id"] for r in rows]
+            for k in range(0, len(ids), 500):
+                chunk = ids[k:k + 500]
+                category_total += self.q1(
+                    f"SELECT COALESCE(SUM(paid),0) AS s FROM items WHERE category_id=? "
+                    f"AND entry_id IN ({','.join('?' * len(chunk))})", [category_id, *chunk])["s"]
+        return {"rows": rows[:limit], "count": len(rows),
+                "total": sum(int(r["total"]) for r in rows), "category_total": category_total}
+
+    def _item_names(self, entry_ids: list[int]) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {}
+        for k in range(0, len(entry_ids), 500):
+            chunk = entry_ids[k:k + 500]
+            for r in self.q(f"SELECT entry_id, name FROM items WHERE entry_id IN ({','.join('?' * len(chunk))})",
+                            chunk):
+                out.setdefault(r["entry_id"], []).append(r["name"])
+        return out

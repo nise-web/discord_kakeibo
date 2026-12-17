@@ -23,7 +23,7 @@ class Report:
 
 
 def _bar(rate: float, width: int = 10) -> str:
-    filled = min(width, int(round(rate * width)))
+    filled = max(0, min(width, int(round(rate * width))))  # 返金で負になっても崩さない
     return "█" * filled + "░" * (width - filled)
 
 
@@ -37,7 +37,17 @@ def _budget_lines(rows: list[dict]) -> list[str]:
 
 
 def _cat_lines(rows: list[tuple[str, int]], total: int) -> list[str]:
-    return [f"・{n}: ¥{v:,}（{v / total * 100:.0f}%）" for n, v in rows] if total else ["・支出なし"]
+    if not rows:
+        return ["・支出なし"]
+    if total <= 0:
+        # 返金で合計が0以下の期間は割合を出さない
+        return [f"・{n}: ¥{v:,}" for n, v in rows]
+    return [f"・{n}: ¥{v:,}（{v / total * 100:.0f}%）" for n, v in rows]
+
+
+def _refund_line(db: DB, p: stats.Period) -> list[str]:
+    amount, n = stats.refund_summary(db, p)
+    return [f"うち返金 −¥{amount:,}（{n}件）"] if n else []
 
 
 async def weekly(db: DB, ai: AI | None, today: date) -> Report:
@@ -53,6 +63,7 @@ async def weekly(db: DB, ai: AI | None, today: date) -> Report:
         f"**期間**: {p.start:%m/%d}（月）〜 {p.end:%m/%d}（日）",
         f"**合計**: ¥{total:,}（{stats.entry_count(db, p)}件）　前週比 {stats.pct_change(total, prev_total)}"
         f"（前週 ¥{prev_total:,}）",
+        *_refund_line(db, p),
         "",
         "**カテゴリ別**",
         *_cat_lines(cats, total),
@@ -102,6 +113,7 @@ async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = 
         f"**合計**: ¥{total:,}（{stats.entry_count(db, p)}件）",
         f"前月比 {stats.pct_change(total, prev_total)}（¥{prev_total:,}）／"
         f"前年同月比 {stats.pct_change(total, yoy_total)}（¥{yoy_total:,}）",
+        *_refund_line(db, p),
         "",
         "**カテゴリ別**",
         *_cat_lines(cats, total),

@@ -142,6 +142,7 @@ class AI:
         self.light_model = light_model        # カテゴリ推定・週報
         self.analysis_model = analysis_model  # 月報・/ask
         self.client = anthropic.AsyncAnthropic()
+        self.on_call = None  # 呼び出し成功ごとに呼ぶ関数（Bot が回数の記録に使う）
 
     async def _create(self, *, model: str, effort: str, max_tokens: int, system: str,
                       messages: list, schema: dict | None = None):
@@ -152,7 +153,7 @@ class AI:
         if _supports_fallback(model):
             extra = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
         try:
-            return await self.client.beta.messages.create(
+            resp = await self.client.beta.messages.create(
                 model=model,
                 max_tokens=max_tokens,
                 system=system,
@@ -160,6 +161,12 @@ class AI:
                 output_config=output_config,
                 **extra,
             )
+            if self.on_call is not None:
+                try:
+                    self.on_call()
+                except Exception:
+                    log.exception("AI呼び出し回数の記録に失敗")
+            return resp
         except anthropic.RateLimitError as e:
             raise RateLimitError("APIのレート制限に達しました。少し待ってからやり直してください。") from e
         except anthropic.AuthenticationError as e:

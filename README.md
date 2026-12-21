@@ -1,11 +1,30 @@
 # レシート家計簿Bot
 
-Discord にレシートの写真を投稿すると、AI（Claude）が品目ごとに読み取り、確認してから SQLite の家計簿に記録する自分専用Bot。
-週報・月報を #report に、予算・ペース・確認忘れの通知を #alert に自動で送る。
+Discord にレシートの写真を投稿すると、AI が品目ごとに読み取り、確認してから SQLite の家計簿に記録する、自分専用の Discord Bot です。
+週報・月報を #report に、予算・ペース・確認忘れの通知を #alert に自動で送ります。
+AI プロバイダは Gemini（無料枠）と Claude（有料）を `.env` で切り替えられます。
 
-仕様書: `~/Downloads/レシート家計簿Bot 仕様書.md`（v1.0）
+## できること
 
-**AIは書いてある数字を読むだけ**。税込換算・値引きの振り分け・検算・集計はすべて Python（`kakeibo/processing.py`, `kakeibo/stats.py`）が行う。
+- レシート画像・PDF・ネット注文スクリーンショットの読み取り（品目・値引き・税率・支払方法まで）
+- 確認画面での修正・確定。確定済みの修正・返金・再読み取りも、差分確認と監査ログ付き
+- 同じ画像・似た登録の重複検知（二重計上の防止）
+- サブスク管理（請求日の確認待ち、事前通知、月換算固定費の集計）
+- 週報・月報、カテゴリ予算、データ品質チェック（`/check`）
+- AI の回数制限・一時障害時は画像をキューに退避し、復旧後に自動で読み込む
+
+## 設計方針
+
+- **AIは書いてある数字を読むだけ**。税込換算・値引きの振り分け・検算・集計はすべて Python（`kakeibo/processing.py`, `kakeibo/stats.py`）が行う
+- **自動確定しない**。レシートもサブスク請求も、利用者がボタンを押して初めて確定集計に入る
+- **失敗しても捨てない**。AI の制限・障害時はキューに退避し、制限中は API を叩かない
+- データは手元の SQLite に置く。外部に送るのは AI 読み取り用の画像と、集計値のみ（レポートの AI コメント用）
+
+## 注意
+
+- 個人利用前提の実装です。複数人・複数サーバーでの利用は想定していません
+- Gemini 無料枠では、送った画像や集計が Google の製品改善に使われ、人が見ることもあります（詳細は「AI まわり」）
+- ライセンスは未設定です。レビュー・参考目的での閲覧を想定しています
 
 ## 構成
 
@@ -14,10 +33,12 @@ Discord にレシートの写真を投稿すると、AI（Claude）が品目ご�
 | `kakeibo/bot.py` | Bot本体・スラッシュコマンド・画像投稿の受付・定期実行 |
 | `kakeibo/views.py` | 確認画面（登録／基本情報を修正／品目を修正／破棄）、Modal、プルダウン |
 | `kakeibo/ai.py` | Claude API（読み取り・カテゴリ推定・レポートのコメント・/ask） |
-| `kakeibo/processing.py` | 外税→税込換算、値引きのひも付け・按分、端数調整、検算 |
-| `kakeibo/db.py` | SQLite スキーマ（仕様書5章のテーブル）と操作。監査ログ・確定済みの修正・返金・再読み取りの提案・検索 |
-| `kakeibo/quality.py` | `/check` のデータ品質チェック（読み取りのみ） |
+| `kakeibo/ai_gemini.py` | Gemini API（同上。無料枠の回数制限・一時障害の判定を含む） |
+| `kakeibo/subscriptions.py` | サブスクの請求日計算・確認待ち・通知 |
 | `kakeibo/diffing.py` | 変更前→変更後の差分の文章化（修正・再読み取り・`/history`） |
+| `kakeibo/processing.py` | 外税→税込換算、値引きのひも付け・按分、端数調整、検算 |
+| `kakeibo/db.py` | SQLite スキーマと操作。監査ログ・確定済みの修正・返金・再読み取りの提案・検索 |
+| `kakeibo/quality.py` | `/check` のデータ品質チェック（読み取りのみ） |
 | `kakeibo/fx.py` | ドル入力の解析と USD→JPY 換算（Frankfurter/ECB、予備にExchangeRate-API） |
 | `kakeibo/stats.py` | 集計クエリ（確定データのみ） |
 | `kakeibo/reports.py` | 週報・月報・予算通知 |
@@ -40,7 +61,7 @@ Discord にレシートの写真を投稿すると、AI（Claude）が品目ご�
 
 ```bash
 sudo apt install python3-venv fonts-noto-cjk   # 日本語フォントはグラフ用
-git clone <このリポジトリ> ~/receipt-kakeibo-bot   # またはコピー
+git clone https://github.com/nise-web/discord_kakeibo.git ~/receipt-kakeibo-bot
 cd ~/receipt-kakeibo-bot
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -160,7 +181,7 @@ journalctl -u kakeibo-bot -f      # ログ
 - `/sub pause ID` で一時停止、`/sub resume ID [次回請求日]` で再開、`/sub cancel ID` で解約済み、`/sub delete ID 確認:true` で契約自体を削除する。削除しても確定済みの支出は家計簿に残る
 - 月報には、その月の確定したサブスク請求、現在の月換算固定費、今後30日の請求予定を分けて載せる
 
-### 計算のルール（仕様書3章）
+### 計算のルール
 
 - 金額は税込で記録。品目ごとに 定価 / 値引き / 支払額
 - 外税レシートは品目ごとの税率（8%/10%）で税込に換算し、レシート合計との端数（数円）は金額が最大の品目で調整
@@ -168,7 +189,7 @@ journalctl -u kakeibo-bot -f      # ログ
 - 「値引 −50」など品目の値引きは直前の品目にひも付け、クーポンなど全体の値引きは各品目へ金額比で按分（元の値引き行も名前付きで `discounts` に残す）
 - ネット注文は入力元 `online`、送料・手数料は独立した品目、日付は注文日
 
-### キュー取り込み（シャロ経由・枠切れ時の自動退避）
+### キュー取り込み（外部連携・枠切れ時の自動退避）
 
 - `QUEUE_DIR`（既定 `~/kakeibo-queue`）に置かれた画像を、Bot が2分ごとにファイル名順に取り込む
 - Discord への直接投稿（#receipt への画像貼り付け・`/receipt`）が無料枠の回数制限に当たった場合も、画像をこのキューに自動保存し、リセット後に読み込む。制限中はAPIを叩かず、投稿画像をそのままキューに入れる。503 など一時的な障害でも同様にキューへ退避する
@@ -209,7 +230,7 @@ journalctl -u kakeibo-bot -f      # ログ
 ## テスト
 
 ```bash
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q   # 108件
 ```
 
 ## 後のフェーズ（未実装）
@@ -231,22 +252,9 @@ journalctl -u kakeibo-bot -f      # ログ
 
 デプロイ前に `scripts/backup.py` で DB をバックアップしておくこと。
 
-## このRaspberry Piでの設置状況（2026-11-10）
+## 運用メモ
 
-sudo なしで動かすため、systemd の**ユーザーサービス**（`deploy/user/`）で設置済み。linger を有効にしたので、ログインしていなくても起動時に動く。
-
-| 項目 | 場所 |
-| --- | --- |
-| コード・venv | `~/receipt-kakeibo-bot`（`teruna@raspberrypi`） |
-| DB・画像 | `/mnt/disk1/kakeibo`（SnapRAID の d1 に直接。mergerfs 越しだと SQLite の WAL が不安定なため `/mnt/pool` ではなくディスクのパスを使う） |
-| バックアップ | `/mnt/pool/backup/kakeibo`（mergerfs のプール。毎日 3:30、Piの時刻はロンドン時間） |
-| 設定 | `~/receipt-kakeibo-bot/.env`（権限600。AIは Gemini `gemini-3.6-flash`） |
-
-`.env` を埋めたら:
-
-```bash
-systemctl --user enable --now kakeibo-bot
-journalctl _SYSTEMD_USER_UNIT=kakeibo-bot.service -f   # このPiでは --user のログが残らないのでこちら
-```
-
-コードを更新したら `systemctl --user restart kakeibo-bot`。
+- sudo なしで動かす場合は systemd のユーザーサービス（`deploy/user/`）を使う。linger を有効にすれば、ログインしていなくても起動時に動く
+- SQLite の DB は、ネットワーク越しのファイルシステムではなくローカルディスク上に置くこと（WAL が不安定になるため）
+- `.env` の権限は 600 にしておくこと
+- コードを更新したら Bot を再起動する。確認画面のボタンは再起動後も使える

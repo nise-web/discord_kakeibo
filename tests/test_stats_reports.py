@@ -32,17 +32,21 @@ def test_budget_alerts_once():
     db, food = make_db()
     db.set_budget(food, 3500)  # 3000/3500 = 86%
     eid = db.q1("SELECT id FROM entries WHERE date='2026-11-05'")["id"]
-    msgs = reports.budget_alerts(db, eid, date(2026, 11, 9))
-    assert len(msgs) == 1 and "80%" in msgs[0]
-    assert reports.budget_alerts(db, eid, date(2026, 11, 9)) == []  # 二度目は出ない
+    notices = reports.budget_alerts(db, eid, date(2026, 11, 9))
+    assert len(notices) == 1 and "80%" in notices[0][1]
+    # 判定だけでは記録されない（送信成功後に呼び出し側が記録する）
+    assert reports.budget_alerts(db, eid, date(2026, 11, 9)) == notices
+    for kind, target in notices[0][0]:
+        db.log_notification(kind, target)
+    assert reports.budget_alerts(db, eid, date(2026, 11, 9)) == []  # 記録後は出ない
 
 
 def test_pace_warning():
     db, food = make_db()
     db.set_budget(food, 8000)  # 3000 / 9日 * 30日 = 10000 > 8000
     eid = db.q1("SELECT id FROM entries WHERE date='2026-11-05'")["id"]
-    msgs = reports.budget_alerts(db, eid, date(2026, 11, 9))
-    assert len(msgs) == 1 and "ペース" in msgs[0]
+    notices = reports.budget_alerts(db, eid, date(2026, 11, 9))
+    assert len(notices) == 1 and "ペース" in notices[0][1]
 
 
 def test_monthly_report_builds_with_charts():

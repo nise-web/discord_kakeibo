@@ -167,8 +167,13 @@ async def monthly(db: DB, ai: AI | None, year: int, month: int, with_ai: bool = 
 
 # ---- 予算通知 ----
 
-def budget_alerts(db: DB, entry_id: int, today: date) -> list[str]:
-    """確定した支出のカテゴリについて、80%・100%・ペース超過を判定する。重複は notification_log で防ぐ。"""
+def budget_alerts(db: DB, entry_id: int, today: date) -> list[tuple[list[tuple[str, str]], str]]:
+    """確定した支出のカテゴリについて、80%・100%・ペース超過を判定する。
+
+    戻り値は (送信成功後に notification_log へ記録するキー一覧, 本文) の一覧。
+    ここでは記録しない。送信前に記録すると、送信失敗時に通知が失われるため、
+    記録は呼び出し側が送信成功後に行う。重複判定は既存の記録で行う。
+    """
     e = db.entry(entry_id)
     if not e:
         return []
@@ -188,15 +193,18 @@ def budget_alerts(db: DB, entry_id: int, today: date) -> list[str]:
         budget = b["monthly_amount"]
         spent = stats.category_spent(db, cid, p)
         rate = spent / budget
-        if rate >= 1 and db.log_notification("budget100", f"{ym}:{cid}"):
-            db.log_notification("budget80", f"{ym}:{cid}")
-            out.append(f"🔴 **{b['name']}** が今月の予算を超えました：¥{spent:,} / ¥{budget:,}（{rate * 100:.0f}%）")
-        elif 0.8 <= rate < 1 and db.log_notification("budget80", f"{ym}:{cid}"):
-            out.append(f"🟡 **{b['name']}** が今月の予算の80%に達しました：¥{spent:,} / ¥{budget:,}"
-                       f"（残り ¥{budget - spent:,}）")
+        if rate >= 1 and not db.was_notified("budget100", f"{ym}:{cid}"):
+            # 100%を送ったら80%も済んだ扱いにするため、両方のキーを返す
+            out.append(([("budget100", f"{ym}:{cid}"), ("budget80", f"{ym}:{cid}")],
+                        f"🔴 **{b['name']}** が今月の予算を超えました：¥{spent:,} / ¥{budget:,}（{rate * 100:.0f}%）"))
+        elif 0.8 <= rate < 1 and not db.was_notified("budget80", f"{ym}:{cid}"):
+            out.append(([("budget80", f"{ym}:{cid}")],
+                        f"🟡 **{b['name']}** が今月の予算の80%に達しました：¥{spent:,} / ¥{budget:,}"
+                        f"（残り ¥{budget - spent:,}）"))
         elif rate < 0.8 and today.day >= 5:
             projected = spent / today.day * days_in_month
-            if projected > budget and db.log_notification("pace", f"{ym}:{cid}"):
-                out.append(f"⚠️ **{b['name']}** はこのペースだと月末に約 ¥{projected:,.0f} になり、"
-                           f"予算 ¥{budget:,} を超えそうです（今 ¥{spent:,}、{today.day}/{days_in_month}日）。")
+            if projected > budget and not db.was_notified("pace", f"{ym}:{cid}"):
+                out.append(([("pace", f"{ym}:{cid}")],
+                            f"⚠️ **{b['name']}** はこのペースだと月末に約 ¥{projected:,.0f} になり、"
+                            f"予算 ¥{budget:,} を超えそうです（今 ¥{spent:,}、{today.day}/{days_in_month}日）。"))
     return out

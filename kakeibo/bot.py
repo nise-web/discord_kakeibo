@@ -273,13 +273,21 @@ class KakeiboBot(commands.Bot):
         return self.db.create_reread_proposal(entry_id, ext["raw_text"], payload, base_fp)
 
     async def after_confirm(self, entry_id: int) -> None:
-        """登録確定後：予算チェック → #alert"""
-        msgs = reports.budget_alerts(self.db, entry_id, self.today())
-        if not msgs:
+        """登録確定後：予算チェック → #alert。通知済みの記録は送信成功後。"""
+        notices = reports.budget_alerts(self.db, entry_id, self.today())
+        if not notices:
             return
         ch = await self.get_text_channel("alert")
-        if ch:
-            await ch.send("\n".join(msgs))
+        if not ch:
+            return  # 記録しないので、次回の確定時に改めて判定される
+        try:
+            await ch.send("\n".join(msg for _, msg in notices))
+        except discord.HTTPException:
+            log.exception("予算アラートの送信に失敗")
+            return
+        for keys, _ in notices:
+            for kind, target in keys:
+                self.db.log_notification(kind, target)
 
     # ---- 画像を投稿するだけで登録 ----
     async def on_message(self, message: discord.Message) -> None:
@@ -587,24 +595,24 @@ class KakeiboBot(commands.Bot):
         if now.hour < self.report_hour():
             return
         today = now.date()
-        # 月曜は週報（起動が遅れても、その日のうちなら送る。送った記録で二重送信を防ぐ）
-        if today.weekday() == 0:
-            p = stats.last_week(today)
-            if not self.db.was_notified("weekly_report", p.start.isoformat()):
-                ch = await self.get_text_channel("report")
-                if ch:
-                    rep = await reports.weekly(self.db, self.ai, today)
-                    await send_report(ch, rep)
-                    self.db.log_notification("weekly_report", p.start.isoformat())
-        if today.day == 1:
-            y, m = stats.prev_month(today.year, today.month)
-            key = f"{y}-{m:02d}"
-            if not self.db.was_notified("monthly_report", key):
-                ch = await self.get_text_channel("report")
-                if ch:
-                    rep = await reports.monthly(self.db, self.ai, y, m, today=today)
-                    await send_report(ch, rep)
-                    self.db.log_notification("monthly_report", key)
+        # 直近の完了した週・月のレポートが未送信なら、曜日・日付によらず補完する。
+        # Botが月曜・1日に止まっていても、復旧後の定期処理で送る。
+        # 対象は直近1期間だけなので、長期停止でも古い分が一斉送信されることはない。
+        p = stats.last_week(today)
+        if not self.db.was_notified("weekly_report", p.start.isoformat()):
+            ch = await self.get_text_channel("report")
+            if ch:
+                rep = await reports.weekly(self.db, self.ai, today)
+                await send_report(ch, rep)
+                self.db.log_notification("weekly_report", p.start.isoformat())
+        y, m = stats.prev_month(today.year, today.month)
+        key = f"{y}-{m:02d}"
+        if not self.db.was_notified("monthly_report", key):
+            ch = await self.get_text_channel("report")
+            if ch:
+                rep = await reports.monthly(self.db, self.ai, y, m, today=today)
+                await send_report(ch, rep)
+                self.db.log_notification("monthly_report", key)
 
     async def _run_subscriptions(self) -> None:
         """請求前・無料期間終了前の通知と、請求日の確認待ち作成。
@@ -723,8 +731,13 @@ class KakeiboBot(commands.Bot):
             kind = ("🔁 サブスク" if r["source"] == "subscription"
                     else "↩️ 返金" if r["kind"] == "refund" else "🧾")
             lines.append(f"・{kind} #{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
+        try:
+            await ch.send("\n".join(lines)[:2000])
+        except discord.HTTPException:
+            log.exception("未確定リマインドの送信に失敗")
+            return  # 記録しないので、次回の定期処理で再送される
+        for r in rows:
             self.db.log_notification("pending_reminder", str(r["id"]))
-        await ch.send("\n".join(lines)[:2000])
 
 
 SOURCE_ICON = {"receipt": "🧾", "manual": "✍️", "online": "🛒", "subscription": "🔁"}

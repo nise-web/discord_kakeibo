@@ -724,20 +724,33 @@ class KakeiboBot(commands.Bot):
         ch = await self.get_text_channel("alert")
         if not ch:
             return
-        lines = ["⏰ 未確定のままの登録があります。確認してボタンを押してください。"]
+        header = "⏰ 未確定のままの登録があります。確認してボタンを押してください。"
+        chunks: list[tuple[str, list[object]]] = []
+        chunk_text = header
+        chunk_rows: list[object] = []
         for r in rows:
             link = (f"https://discord.com/channels/{ch.guild.id}/{r['channel_id']}/{r['message_id']}"
                     if r["message_id"] and getattr(ch, "guild", None) else "")
             kind = ("🔁 サブスク" if r["source"] == "subscription"
                     else "↩️ 返金" if r["kind"] == "refund" else "🧾")
-            lines.append(f"・{kind} #{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}")
-        try:
-            await ch.send("\n".join(lines)[:2000])
-        except discord.HTTPException:
-            log.exception("未確定リマインドの送信に失敗")
-            return  # 記録しないので、次回の定期処理で再送される
-        for r in rows:
-            self.db.log_notification("pending_reminder", str(r["id"]))
+            line = f"・{kind} #{r['id']} {r['date']} {r['store'] or '（店名なし）'} ¥{r['total']:,} {link}"
+            if len(chunk_text) + len(line) + 1 > 1900:
+                chunks.append((chunk_text, chunk_rows))
+                chunk_text = header
+                chunk_rows = []
+            chunk_text += f"\n{line}"
+            chunk_rows.append(r)
+        if chunk_rows:
+            chunks.append((chunk_text, chunk_rows))
+
+        for text, chunk_rows in chunks:
+            try:
+                await ch.send(text)
+            except discord.HTTPException:
+                log.exception("未確定リマインドの送信に失敗")
+                return  # 未送信分は記録しないので、次回の定期処理で再送される
+            for r in chunk_rows:
+                self.db.log_notification("pending_reminder", str(r["id"]))
 
 
 SOURCE_ICON = {"receipt": "🧾", "manual": "✍️", "online": "🛒", "subscription": "🔁"}
@@ -1869,4 +1882,3 @@ def register_commands(bot: KakeiboBot) -> None:
         await interaction.followup.send(f"✅ {ch.mention} に送りました。", ephemeral=True)
 
     tree.add_command(conf)
-

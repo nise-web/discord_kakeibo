@@ -22,13 +22,14 @@ def make_db_with_budget():
 
 
 class FakeChannel:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, fail_at=None):
         self.sent = []
         self.fail = fail
+        self.fail_at = fail_at
         self.guild = SimpleNamespace(id=1)
 
     async def send(self, *args, **kwargs):
-        if self.fail:
+        if self.fail or self.fail_at == len(self.sent) + 1:
             raise discord.HTTPException(SimpleNamespace(status=500, reason="err"), "boom")
         self.sent.append((args, kwargs))
         return SimpleNamespace(id=99, channel=SimpleNamespace(id=1))
@@ -96,6 +97,52 @@ def test_pending_reminder_logged_only_after_send():
     asyncio.run(bot._remind_pending())
     assert len(ch.sent) == 1
     assert db.was_notified("pending_reminder", str(eid))
+
+
+def test_pending_reminders_split_long_messages_and_log_every_sent_entry():
+    db, _ = make_db_with_budget()
+    entry_ids = []
+    for i in range(24):
+        eid = db.create_entry({"date": "2026-11-08", "store": f"店{i}-" + "あ" * 100,
+                               "total": 500, "source": "manual"},
+                              [{"name": "y", "list_price": 500, "discount": 0, "paid": 500,
+                                "category_id": None}], [])
+        entry_ids.append(eid)
+    old = (datetime.now().astimezone() - timedelta(hours=25)).isoformat(timespec="seconds")
+    db.conn.executemany("UPDATE entries SET created_at=? WHERE id=?", [(old, eid) for eid in entry_ids])
+    db.conn.commit()
+    ch = FakeChannel()
+    bot = make_bot(db, ch)
+
+    asyncio.run(bot._remind_pending())
+
+    assert len(ch.sent) > 1
+    assert all(len(args[0]) <= 2000 for args, _ in ch.sent)
+    assert all(db.was_notified("pending_reminder", str(eid)) for eid in entry_ids)
+
+
+def test_pending_reminder_failure_logs_only_successfully_sent_chunks():
+    db, _ = make_db_with_budget()
+    entry_ids = []
+    for i in range(24):
+        eid = db.create_entry({"date": "2026-11-08", "store": f"店{i}-" + "あ" * 100,
+                               "total": 500, "source": "manual"},
+                              [{"name": "y", "list_price": 500, "discount": 0, "paid": 500,
+                                "category_id": None}], [])
+        entry_ids.append(eid)
+    old = (datetime.now().astimezone() - timedelta(hours=25)).isoformat(timespec="seconds")
+    db.conn.executemany("UPDATE entries SET created_at=? WHERE id=?", [(old, eid) for eid in entry_ids])
+    db.conn.commit()
+    ch = FakeChannel(fail_at=2)
+    bot = make_bot(db, ch)
+
+    asyncio.run(bot._remind_pending())
+
+    sent_ids = {int(part.split("#", 1)[1].split()[0])
+                for args, _ in ch.sent for part in args[0].splitlines() if "#" in part}
+    assert sent_ids
+    assert all(db.was_notified("pending_reminder", str(eid)) == (eid in sent_ids)
+               for eid in entry_ids)
 
 
 def test_reports_catch_up_after_missed_monday_and_first():
